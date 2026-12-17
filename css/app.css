@@ -357,3 +357,11 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .cal-cell.wkend.today { background: var(--surface); }
 .steps { padding-left: 1.3em; margin: 10px 0; }
 .steps li { margin: 6px 0; }
+
+/* rota import */
+.rota-line { display: flex; align-items: center; gap: 12px; background: var(--surface-2); border-radius: 14px; padding: 10px 12px; margin-bottom: 6px; }
+.rota-line input { width: 22px; height: 22px; accent-color: var(--gold); flex: none; }
+.rota-line .grow { flex: 1; display: flex; flex-direction: column; }
+.rota-line small { color: var(--muted); font-size: .8rem; }
+.rota-line.dup { opacity: .5; }
+.rota-line .datebox { background: var(--surface); }

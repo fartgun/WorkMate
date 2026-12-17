@@ -390,6 +390,61 @@ function calendarSheet() {
     <button class="btn primary block" data-action="do-export-ics">Send shifts${changed ? ` (${changed} upcoming)` : ''}</button>`);
 }
 
+// ---------- rota links ----------
+// A link like  …/#add=<base64 JSON>  adds a week of shifts. JSON: { s: [[date, start, finishCode], …] }
+const FINISH_TYPES = {
+  r: { name: 'Rush', end: '21:00', icon: 'car', color: '#f76b15' },
+  l: { name: 'Late', end: '23:00', icon: 'moon', color: '#3e63dd' },
+  close: { name: 'Close', end: '00:00', icon: 'home', color: '#e5484d' },
+};
+
+function decodeRotaLink() {
+  const m = location.hash.match(/^#add=([\w-]+)/);
+  if (!m) return null;
+  history.replaceState(null, '', location.pathname + location.search);
+  try {
+    const b64 = m[1].replace(/-/g, '+').replace(/_/g, '/');
+    const json = decodeURIComponent(escape(atob(b64 + '==='.slice((b64.length + 3) % 4))));
+    const data = JSON.parse(json);
+    if (!Array.isArray(data.s)) throw new Error();
+    return data.s.filter((r) => /^\d{4}-\d{2}-\d{2}$/.test(r[0]) && /^\d{1,2}:\d{2}$/.test(r[1]));
+  } catch {
+    toast("That rota link didn't work. Ask for a fresh one.");
+    return null;
+  }
+}
+
+function typeForCode(code) {
+  const key = String(code || '').trim().toLowerCase();
+  const def = FINISH_TYPES[{ rush: 'r', late: 'l', c: 'close' }[key] || key];
+  if (!def) return null;
+  const ck = Object.keys(FINISH_TYPES).find((k) => FINISH_TYPES[k] === def);
+  return state.templates.find((t) => t.rotaCode === ck) || { ...def, rotaCode: ck, isNew: true };
+}
+
+function rotaImportSheet(rows) {
+  if (!state.jobs.length) return toast('Set up your job first, then open the rota link again.');
+  const job = state.jobs.find((j) => j.delivery) || state.jobs[0];
+  const items = rows.map(([date, start, code], i) => {
+    const t = typeForCode(code);
+    const dup = state.shifts.some((s) => s.date === date && s.start === start.padStart(5, '0') && s.jobId === job.id);
+    return { i, date, start: start.padStart(5, '0'), code, t, dup };
+  });
+  ui.pendingRota = { items, jobId: job.id };
+  const fresh = items.filter((x) => !x.dup).length;
+  openSheet(`<p class="eyebrow">From your rota</p><h2>Add ${plural(fresh, 'shift')}?</h2>
+    <form data-form="rota">
+      ${items.map((x) => `<label class="rota-line${x.dup ? ' dup' : ''}">
+        <input type="checkbox" name="pick" value="${x.i}" ${x.dup ? '' : 'checked'}>
+        <span class="datebox" style="--c:${x.t?.color || job.color}"><b>${parseKey(x.date).getDate()}</b><small>${parseKey(x.date).toLocaleDateString(undefined, { weekday: 'short' })}</small></span>
+        <span class="grow"><b>${x.start}${x.code ? ` → ${esc(x.code)}` : ''}</b><small>${x.dup ? 'already on your rota' : x.t ? `${esc(x.t.name)} · usually done by ${x.t.end}` : 'finish not given'}</small></span>
+        ${x.t ? `<span class="type-ic sm" style="--c:${x.t.color}">${iconSvg(x.t.icon)}</span>` : ''}
+      </label>`).join('')}
+      <p class="fine">Finish times are only a guess for planning your pay. Your real hours come from clocking in and out. You can change the guesses in You → Shift types.</p>
+      <button class="btn primary block" type="submit">Add to my rota</button>
+    </form>`);
+}
+
 function togglePaint(key, cell) {
   const t = templateById(ui.paint);
   if (!t) return;
@@ -890,6 +945,30 @@ function clockOutForm() {
   tick();
 }
 
+// Rota shifts only give a start time; learn each finish type's usual end from real clock-outs.
+function learnFinish(st, templateId) {
+  const t = st.templates.find((x) => x.id === templateId);
+  if (!t?.rotaCode) return;
+  const ends = st.shifts
+    .filter((x) => x.templateId === t.id && x.actualEnd)
+    .sort((a, b) => b.actualEnd.localeCompare(a.actualEnd))
+    .slice(0, 8)
+    .map((x) => {
+      const d = new Date(x.actualEnd);
+      const m = d.getHours() * 60 + d.getMinutes();
+      return m < 12 * 60 ? m + 24 * 60 : m; // after midnight counts as late night
+    })
+    .sort((a, b) => a - b);
+  if (ends.length < 2) return;
+  const med = ends[Math.floor(ends.length / 2)] % (24 * 60);
+  const rounded = Math.round(med / 15) * 15;
+  const end = `${String(Math.floor(rounded / 60) % 24).padStart(2, '0')}:${String(rounded % 60).padStart(2, '0')}`;
+  if (end === t.end) return;
+  const old = t.end;
+  t.end = end;
+  st.shifts.forEach((x) => { if (x.templateId === t.id && !x.actualStart && x.end === old && !isWorked(x)) x.end = end; });
+}
+
 function wrapped(s, before) {
   $toast.classList.remove('show');
   const job = jobById(s.jobId);
@@ -951,6 +1030,29 @@ function readDelivery(fd, prev = {}) {
 }
 
 const forms = {
+  rota(fd) {
+    const picked = new Set(fd.getAll('pick').map(Number));
+    const { items, jobId } = ui.pendingRota || { items: [] };
+    let added = 0;
+    update((st) => {
+      for (const x of items) {
+        if (!picked.has(x.i)) continue;
+        let t = x.t && (st.templates.find((tt) => tt.rotaCode === x.t.rotaCode) || null);
+        if (x.t && !t) {
+          t = { id: uid(), name: x.t.name, short: '', jobId, icon: x.t.icon, color: x.t.color, allDay: false, off: false, reminder: '60', start: x.start, end: x.t.end, breakMins: 0, rotaCode: x.t.rotaCode };
+          st.templates.push(t);
+        }
+        st.shifts.push({ id: uid(), jobId, templateId: t?.id, date: x.date, start: x.start, end: t?.end || hhmm(new Date(atTime(x.date, x.start).getTime() + 5 * 36e5)), breakMins: 0 });
+        added++;
+      }
+    });
+    ui.pendingRota = null;
+    closeSheet();
+    if (added) {
+      toast(`${plural(added, 'shift')} added`, { label: 'Send to calendar', fn: () => calendarSheet() });
+      confetti();
+    }
+  },
   welcome(fd, form, submitter) {
     update((st) => (st.settings.name = (fd.get('name') || '').trim()));
     jobForm(null, submitter?.value);
@@ -1078,6 +1180,7 @@ const forms = {
       s.breakMins = num(fd.get('breakMins'));
       if (job?.delivery) s.delivery = readDelivery(fd, s.delivery);
       st.live = null;
+      learnFinish(st, s.templateId);
     });
     wrapped(s, before);
   },
@@ -1361,6 +1464,14 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$sheet.
 document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
 
 render(true);
+{
+  const rows = decodeRotaLink();
+  if (rows?.length) rotaImportSheet(rows);
+}
+window.addEventListener('hashchange', () => {
+  const rows = decodeRotaLink();
+  if (rows?.length) rotaImportSheet(rows);
+});
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
