@@ -1,0 +1,161 @@
+// Unit tests for the pay and time maths. Run: node --test tests/
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles } from '../js/calc.js';
+import { periodsBetween, payStreams, periodAmount } from '../js/pay.js';
+import { dateKey, parseKey, addDays, startOfWeek } from '../js/util.js';
+
+const d = (s) => new Date(`${s}T00:00`);
+const job = { id: 'j', delivery: true, rate: 12.76, perDelivery: 1.8, perMile: 0, costPerMile: 0.15 };
+
+test('normal shift hours and pay', () => {
+  const s = { id: 1, jobId: 'j', date: '2026-12-14', start: '17:00', end: '23:00', breakMins: 0, delivery: { count: 10, cashTips: 5, cardTips: 4.5 } };
+  assert.equal(shiftHours(s), 6);
+  const p = shiftPay(s, job);
+  assert.equal(p.wage.toFixed(2), '76.56');
+  assert.equal(p.mileagePay, 18);
+  assert.equal(p.tips, 9.5);
+  assert.equal(p.total.toFixed(2), '104.06');
+});
+
+test('overnight shift ends the next day', () => {
+  const s = { date: '2026-12-14', start: '17:00', end: '00:30', breakMins: 0 };
+  const { start, end } = shiftTimes(s);
+  assert.equal(dateKey(end), '2026-12-15');
+  assert.equal(shiftHours(s), 7.5);
+});
+
+test('unpaid break is taken off', () => {
+  assert.equal(shiftHours({ date: '2026-12-14', start: '11:00', end: '23:00', breakMins: 30 }), 11.5);
+});
+
+test('clocked times win over planned times', () => {
+  const s = { date: '2026-12-14', start: '17:00', end: '21:00', actualStart: new Date('2026-12-14T16:55').toISOString(), actualEnd: new Date('2026-12-14T22:40').toISOString() };
+  assert.equal(shiftHours(s).toFixed(3), (5.75).toFixed(3));
+});
+
+test('live shift counts up to now', () => {
+  const s = { date: '2026-12-14', start: '17:00', end: '21:00', actualStart: new Date('2026-12-14T17:00').toISOString() };
+  assert.equal(shiftHours(s, new Date('2026-12-14T19:30')), 2.5);
+});
+
+test('clock-in late evening, clock-out after midnight', () => {
+  const s = { date: '2026-12-14', start: '23:30', end: '01:15', actualStart: new Date('2026-12-14T23:30').toISOString(), actualEnd: new Date('2026-12-15T01:15').toISOString() };
+  assert.equal(shiftHours(s), 1.75);
+});
+
+test('rate changes apply from their date', () => {
+  const j = { ...job, rateChanges: [{ from: '2027-01-12', perDelivery: 1.3 }, { from: '2027-04-01', rate: 13.5 }] };
+  assert.deepEqual(ratesOn(j, '2027-01-11'), { rate: 12.76, perDelivery: 1.8, perMile: 0 });
+  assert.deepEqual(ratesOn(j, '2027-01-12'), { rate: 12.76, perDelivery: 1.3, perMile: 0 });
+  assert.deepEqual(ratesOn(j, '2027-05-01'), { rate: 13.5, perDelivery: 1.3, perMile: 0 });
+  const s = { date: '2027-01-12', start: '17:00', end: '21:00', breakMins: 0, delivery: { count: 10 } };
+  assert.equal(shiftPay(s, j).mileagePay, 13);
+});
+
+test('a per-shift rate overrides the job rate', () => {
+  const s = { date: '2026-12-25', start: '17:00', end: '21:00', rate: 20 };
+  assert.equal(shiftPay(s, job).wage, 80);
+});
+
+test('leave / sick days earn nothing and are not counted as worked', () => {
+  const s = { date: '2026-12-01', allDay: true, off: true, start: '09:00', end: '17:00' };
+  assert.equal(shiftPay(s, job).total, 0);
+  assert.equal(isWorked(s), false);
+  assert.equal(summarize([s], { j: job }).shifts, 0);
+  const { start, end } = shiftTimes(s);
+  assert.equal((end - start) / 36e5, 24);
+});
+
+test('odometer beats typed miles', () => {
+  assert.equal(deliveryMiles({ odoStart: 1000, odoEnd: 1042, miles: 5 }), 42);
+  assert.equal(deliveryMiles({ miles: 5 }), 5);
+  assert.equal(deliveryMiles({ odoStart: 1000 }), 0);
+});
+
+test('summary per-hour needs at least 15 minutes', () => {
+  const s = { jobId: 'j', date: '2026-12-14', start: '17:00', end: '17:05', breakMins: 0 };
+  assert.equal(summarize([s], { j: job }).perHour, 0);
+});
+
+const P = (sch, a, b) => periodsBetween(sch, d(a), d(b)).map((p) => `${p.payday} ${p.start}..${p.end}`);
+
+test('4-weekly Monday wages', () => {
+  assert.deepEqual(P({ type: 'weekly', every: 4, anchor: '2026-12-21', lag: 1 }, '2026-12-01', '2027-02-01'), [
+    '2026-12-21 2026-11-23..2026-12-20',
+    '2027-01-18 2026-12-21..2027-01-17',
+  ]);
+});
+
+test('weekly Wednesday mileage, period Tue–Mon', () => {
+  assert.deepEqual(P({ type: 'weekly', every: 1, anchor: '2026-12-23', lag: 2 }, '2026-12-17', '2026-12-31'), [
+    '2026-12-23 2026-12-15..2026-12-21',
+    '2026-12-30 2026-12-22..2026-12-28',
+  ]);
+});
+
+test('anchor date in the future still works backwards', () => {
+  assert.deepEqual(P({ type: 'weekly', every: 2, anchor: '2027-06-04', lag: 0 }, '2027-01-01', '2027-01-31'), [
+    '2027-01-01 2026-12-19..2027-01-01',
+    '2027-01-15 2027-01-02..2027-01-15',
+    '2027-01-29 2027-01-16..2027-01-29',
+  ]);
+});
+
+test('last Friday of the month', () => {
+  assert.deepEqual(P({ type: 'lastWeekday', weekday: 5, monthPeriod: 'month' }, '2027-01-01', '2027-03-01'), [
+    '2027-01-29 2027-01-01..2027-01-31',
+    '2027-02-26 2027-02-01..2027-02-28',
+  ]);
+});
+
+test('monthly on the 31st falls back to month end; weekend moves to Friday', () => {
+  const sch = { type: 'monthlyDate', day: 31, weekendAdjust: true, monthPeriod: 'prevMonth' };
+  // Feb 2027 ends Sunday 28th -> Friday 26th; Jan 31 2027 is a Sunday -> Friday 29th
+  assert.deepEqual(periodsBetween(sch, d('2027-01-01'), d('2027-03-01')).map((p) => p.payday), ['2027-01-29', '2027-02-26']);
+});
+
+test('last working day skips weekends', () => {
+  assert.deepEqual(periodsBetween({ type: 'lastWorkingDay', monthPeriod: 'payday' }, d('2027-07-01'), d('2027-08-01')).map((p) => p.payday), ['2027-07-30']);
+});
+
+test('pay periods never overlap or leave gaps', () => {
+  for (const sch of [
+    { type: 'weekly', every: 1, anchor: '2026-12-23', lag: 2 },
+    { type: 'weekly', every: 4, anchor: '2026-12-21', lag: 1 },
+    { type: 'monthlyDate', day: 15, weekendAdjust: true, monthPeriod: 'payday', lag: 3 },
+    { type: 'lastWeekday', weekday: 5, monthPeriod: 'prevMonth' },
+  ]) {
+    const ps = periodsBetween(sch, d('2027-01-01'), d('2027-12-31'));
+    for (let i = 1; i < ps.length; i++) {
+      assert.equal(dateKey(addDays(parseKey(ps[i - 1].end), 1)), ps[i].start, `${sch.type} ${ps[i].payday}`);
+    }
+  }
+});
+
+test('pay streams: mileage on its own schedule, tips riding along', () => {
+  const j = { ...job, pay: { wage: { type: 'weekly', every: 4, anchor: '2026-12-21', lag: 1 }, mileage: { type: 'weekly', every: 1, anchor: '2026-12-23', lag: 2 }, tips: 'mileage' } };
+  const st = payStreams(j);
+  assert.deepEqual(st.map((x) => [x.key, x.components]), [['wage', ['wage']], ['mileage', ['mileage', 'tips']]]);
+  const shifts = [
+    { id: 1, jobId: 'j', date: '2026-12-15', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 10, cardTips: 4, cashTips: 6 } },
+    { id: 2, jobId: 'j', date: '2026-12-22', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 99 } },
+  ];
+  const a = periodAmount(st[1], { start: '2026-12-15', end: '2026-12-21' }, shifts, new Date('2026-12-30'));
+  assert.equal(a.worked, 22); // 10 × 1.80 + 4 card tips; cash tips excluded
+});
+
+test('mileage "with wages" joins the wage stream', () => {
+  const j = { ...job, pay: { wage: { type: 'weekly', every: 1, anchor: '2026-12-21' }, mileage: 'wage', tips: 'none' } };
+  assert.deepEqual(payStreams(j).map((x) => x.components), [['wage', 'mileage']]);
+});
+
+test('no wage schedule means no pay streams', () => {
+  assert.deepEqual(payStreams({ ...job, pay: { wage: null } }), []);
+});
+
+test('week start helper', () => {
+  assert.equal(dateKey(startOfWeek(d('2026-12-17'), 1)), '2026-12-14');
+  assert.equal(dateKey(startOfWeek(d('2026-12-14'), 1)), '2026-12-14');
+  assert.equal(dateKey(startOfWeek(d('2026-12-17'), 0)), '2026-12-13');
+});

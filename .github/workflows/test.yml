@@ -1,0 +1,21 @@
+name: Tests
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npx playwright install --with-deps chromium
+      - name: Unit tests (UK, US and Australian time zones)
+        run: |
+          TZ=Europe/London node --test tests/unit.test.mjs
+          TZ=America/New_York node --test tests/unit.test.mjs
+          TZ=Australia/Sydney node --test tests/unit.test.mjs
+      - name: App tests in a phone-sized browser
+        run: node tests/e2e.cjs

@@ -365,3 +365,8 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .rota-line small { color: var(--muted); font-size: .8rem; }
 .rota-line.dup { opacity: .5; }
 .rota-line .datebox { background: var(--surface); }
+
+/* data safety */
+.safety { background: var(--surface); border-radius: 16px; padding: 4px 14px; }
+.safety p { display: flex; flex-direction: column; margin: 10px 0; }
+.safety small { color: var(--muted); font-size: .8rem; }

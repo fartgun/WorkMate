@@ -49,6 +49,19 @@ After a minute it is live at `https://<username>.github.io/WorkMate/`.
 > Data is tied to the web address. If the address changes (e.g. after transferring the repo
 > to another account), export a backup first and restore it on the new address.
 
+## Tests
+
+`npm test` runs the pay/time maths tests and a full walk-through of the app in a phone-sized browser
+(set up job, rota link, live shift past midnight, paydays, backup and restore, damaged data, two open copies).
+They also run on GitHub for every push.
+
+## Keeping your data safe
+
+- Stored on the phone in the browser's storage, marked as *protected* when the app is installed.
+- **Back up now** (You tab) shares a backup file to Google Drive or anywhere else; the app reminds you every 2 weeks.
+- A daily safety copy is kept on the phone for 14 days, to roll back mistakes.
+- If two copies of the app are open (installed app and a Chrome tab) they stay in sync instead of overwriting each other.
+
 ## Run locally
 
 Any static file server works, e.g. `python3 -m http.server` then open http://localhost:8000.

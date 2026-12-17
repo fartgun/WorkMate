@@ -1,4 +1,4 @@
-import { state, update, save, onChange, jobById, templateById, shiftById, replaceAll } from './store.js';
+import { state, update, save, onChange, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
@@ -142,7 +142,7 @@ function needsDetails() {
   const now = new Date();
   const cutoff = dateKey(addDays(now, -21));
   return state.shifts
-    .filter((s) => !s.off && jobById(s.jobId)?.delivery && s.date >= cutoff && !(s.actualStart && !s.actualEnd) && !s.skipDetails)
+    .filter((s) => !s.off && jobById(s.jobId)?.delivery && s.date >= cutoff && !(s.actualStart && !s.actualEnd) && !s.logged && !s.actualEnd)
     .filter((s) => shiftTimes(s).end < now && !num(s.delivery?.count))
     .sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -217,6 +217,9 @@ function viewHome() {
     </button>`;
   }
 
+  if (backupDue() && !live) {
+    html += `<button class="nudge subtle" data-action="export-backup">${icon('coin')}<span class="grow"><b>${state.settings.lastBackup ? 'Time for a backup' : 'Back up your shifts'}</b><small>Save a copy to Google Drive in two taps</small></span>${icon('arrow')}</button>`;
+  }
   html += live ? liveCard(live) : startCard();
 
   // Next payday
@@ -521,6 +524,12 @@ function statsRange() {
       const s = addMonths(new Date(now.getFullYear(), now.getMonth(), 1), o);
       return { from: s, to: addDays(addMonths(s, 1), -1), label: s.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }) };
     }
+    case 'tax': {
+      // UK tax year: 6 April to 5 April
+      const y0 = now < new Date(now.getFullYear(), 3, 6) ? now.getFullYear() - 1 : now.getFullYear();
+      const y = y0 + o;
+      return { from: new Date(y, 3, 6), to: new Date(y + 1, 3, 5), label: `Tax year ${y}/${String(y + 1).slice(2)}` };
+    }
     case 'year': {
       const y = now.getFullYear() + o;
       return { from: new Date(y, 0, 1), to: new Date(y, 11, 31), label: String(y) };
@@ -600,7 +609,7 @@ function viewStats() {
       <tbody>${rows.map(({ n, ss }) => `<tr class="${ss === best?.ss ? 'best' : ''}"><td>${n}</td><td>${ss.shifts}</td><td>${moneyRound(ss.total / ss.shifts)}</td><td>${ss.perHour ? money(ss.perHour) : '–'}</td>${hasDelivery ? `<td>${ss.deliveries ? money(ss.perDelivery) : '–'}</td>` : ''}</tr>`).join('')}</tbody></table></section>`;
   }
 
-  const periods = [['week', 'Week'], ['month', 'Month'], ['year', 'Year'], ['all', 'All']];
+  const periods = [['week', 'Week'], ['month', 'Month'], ['tax', 'Tax yr'], ['year', 'Year'], ['all', 'All']];
   return `<div class="seg-ctl">${periods.map(([k, l]) => `<button class="${ui.statsPeriod === k ? 'on' : ''}" data-action="stats-period" data-p="${k}">${l}</button>`).join('')}</div>
     <header class="page-head row-head">
       ${ui.statsPeriod !== 'all' ? '<button class="nav-btn" data-action="stats-move" data-n="-1" aria-label="Previous">‹</button>' : '<span></span>'}
@@ -656,13 +665,44 @@ function viewSettings() {
       ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
     </section>
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
-      <p class="fine">Everything lives on this phone only. Save a backup every so often, and always before changing phone or moving the app.</p>
-      <button class="btn block" data-action="export-backup">Save a backup</button>
+      <div class="safety">
+        <p><b>${ui.persisted ? '✓ Protected storage' : '• Normal storage'}</b><small>${ui.persisted ? "Your phone won't clear this to free up space." : 'Install the app to your home screen for protected storage.'}</small></p>
+        <p><b>${st.lastBackup ? `✓ Backed up ${fmtDate(new Date(st.lastBackup))}` : '! Never backed up'}</b><small>A backup is a file you keep somewhere else, like Google Drive. It's what saves you if the phone is lost or Chrome's data is cleared.</small></p>
+      </div>
+      <button class="btn primary block" data-action="export-backup">Back up now</button>
+      <button class="btn block" data-action="safety-copies">Safety copies (last 14 days)</button>
       <button class="btn block" data-action="import">Restore a backup</button>
       <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
       <button class="btn danger-ghost block" data-action="reset">Erase everything</button>
     </section>`;
+}
+
+// ---------- backups ----------
+async function backupNow() {
+  const json = backupJson();
+  const name = backupName();
+  const mark = () => update((st) => (st.settings.lastBackup = new Date().toISOString()));
+  try {
+    const file = new File([json], name, { type: 'application/json' });
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: 'WorkMate backup' });
+      mark();
+      toast('Backed up');
+      return;
+    }
+  } catch (e) {
+    if (e?.name === 'AbortError') return; // closed the share sheet
+  }
+  download(name, json, 'application/json');
+  mark();
+  toast('Backup saved to Downloads');
+}
+
+function backupDue() {
+  if (state.shifts.filter((s) => isWorked(s)).length < 5) return false;
+  const last = state.settings.lastBackup;
+  return !last || Date.now() - new Date(last) > 14 * 864e5;
 }
 
 // ---------- sheets / forms ----------
@@ -1127,6 +1167,7 @@ const forms = {
           delete existing.actualEnd;
         }
         Object.assign(existing, data);
+        if (shiftTimes(existing).end < new Date()) existing.logged = true;
       } else {
         const n = num(fd.get('repeat'));
         for (let i = 0; i <= n; i++) st.shifts.push({ id: uid(), ...data, date: dateKey(addDays(parseKey(data.date), 7 * i)) });
@@ -1152,6 +1193,8 @@ const forms = {
       if (drop) {
         drop.tip = round2(num(drop.tip) + amount);
         drop.tipType = drop.tipType && drop.tipType !== type ? 'mixed' : type;
+        if (type === 'cash') drop.cash = round2(num(drop.cash) + amount);
+        else drop.card = round2(num(drop.card) + amount);
       }
       if (type === 'cash') d.cashTips = round2(num(d.cashTips) + amount);
       else d.cardTips = round2(num(d.cardTips) + amount);
@@ -1306,8 +1349,11 @@ const actions = {
       if (!d || !num(d.count)) return;
       const last = d.drops?.pop();
       if (last?.tip) {
-        if (last.tipType === 'card') d.cardTips = round2(num(d.cardTips) - last.tip);
-        else d.cashTips = round2(num(d.cashTips) - last.tip);
+        // Each drop remembers its cash and app tips separately (older drops only have tip + type).
+        const cash = last.cash !== undefined || last.card !== undefined ? num(last.cash) : last.tipType === 'card' ? 0 : last.tip;
+        const card = last.cash !== undefined || last.card !== undefined ? num(last.card) : last.tipType === 'card' ? last.tip : 0;
+        d.cashTips = Math.max(0, round2(num(d.cashTips) - cash));
+        d.cardTips = Math.max(0, round2(num(d.cardTips) - card));
       }
       d.count = num(d.count) - 1;
     });
@@ -1321,7 +1367,7 @@ const actions = {
   },
   odo: () => {
     const d = liveShift()?.delivery || {};
-    openSheet(`<p class="eyebrow">Mileage</p><h2>Starting odometer</h2><form data-form="odo">${field('Reading now', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}<p class="fine">You'll put the end reading in when you finish.</p><button class="btn primary block">Save</button></form>`);
+    openSheet(`<p class="eyebrow">Mileage</p><h2>Starting odometer</h2><form data-form="odo">${field('Reading now', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}<p class="fine">You'll put the end reading in when you finish.</p><button class="btn primary block" type="submit">Save</button></form>`);
     setTimeout(() => $sheetBody.querySelector('input')?.focus(), 260);
   },
   'toast-act': () => { $toast.classList.remove('show'); toast.act?.(); },
@@ -1342,12 +1388,30 @@ const actions = {
   },
   'export-csv-all': () => download(`workmate-shifts-all-${todayKey()}.csv`, shiftsCsv(state.shifts), 'text/csv'),
   'export-ics': () => calendarSheet(),
-  'export-backup': () => download(backupName(), backupJson(), 'application/json'),
+  'export-backup': () => backupNow(),
+  'safety-copies': async () => {
+    const list = await listSnapshots();
+    openSheet(`<p class="eyebrow">Undo button</p><h2>Safety copies</h2>
+      <p class="fine">WorkMate quietly keeps a copy of your data each day, on this phone. If something goes wrong, like a deleted job or a bad restore, roll back to one of these. They don't replace a backup: if the phone is lost, these go with it.</p>
+      ${list.length ? list.map((x) => `<button class="row" data-action="restore-snapshot" data-day="${x.day}"><span class="grow"><span class="title">${fmtDate(new Date(x.at), { weekday: 'short', day: 'numeric', month: 'short' })} · ${fmtTime(new Date(x.at))}</span><span class="sub">${esc(x.label)} · ${plural(x.shifts, 'shift')}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">No copies yet. The first is made today.</p>'}`);
+  },
+  'restore-snapshot': async (el) => {
+    if (!confirm('Roll back to this copy? What you have now is kept as another safety copy first.')) return;
+    try {
+      await restoreSnapshot(el.dataset.day);
+      closeSheet();
+      toast('Rolled back');
+    } catch (e) {
+      alert(e.message);
+    }
+  },
   import: () => document.getElementById('import-file').click(),
-  reset: () => {
+  reset: async () => {
     if (!confirm('Erase ALL WorkMate data on this phone? Save a backup first if unsure.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
+    await snapshot('Before erasing', true);
     replaceAll({});
+    go('home');
     toast('All data erased');
   },
   'close-sheet': () => closeSheet(),
@@ -1432,7 +1496,9 @@ document.getElementById('import-file').addEventListener('change', async (e) => {
     if (state.shifts.length && !confirm(`Replace what's on this phone with this backup (${plural(data.shifts.length, 'shift')})?`)) return;
     delete data.app;
     delete data.exportedAt;
+    await snapshot('Before restoring a backup', true);
     replaceAll(data);
+    go('home');
     toast('Backup restored');
   } catch (err) {
     alert(`Couldn't restore: ${err.message}`);
@@ -1464,6 +1530,13 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$sheet.
 document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
 
 render(true);
+problems.forEach((m) => alert(m));
+window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
+snapshot('Daily');
+requestPersist().then((p) => {
+  ui.persisted = p;
+  if (ui.view === 'settings') render();
+});
 {
   const rows = decodeRotaLink();
   if (rows?.length) rotaImportSheet(rows);

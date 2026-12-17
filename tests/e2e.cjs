@@ -1,0 +1,334 @@
+// End-to-end test: drives the real app in a phone-sized Chromium with a faked clock.
+// Run: node tests/e2e.cjs   (serves the app itself on a free port)
+const { chromium, devices } = require('playwright');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert/strict');
+
+const ROOT = path.join(__dirname, '..');
+const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2' };
+const SHOTS = process.env.SHOTS; // optional folder for screenshots
+
+function serve() {
+  const server = http.createServer((req, res) => {
+    const url = decodeURIComponent(req.url.split('?')[0].split('#')[0]);
+    const file = path.join(ROOT, url.endsWith('/') ? url + 'index.html' : url);
+    if (!file.startsWith(ROOT) || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((r) => server.listen(0, () => r(server)));
+}
+
+const rotaLink = (base, rows) => base + '#add=' + Buffer.from(JSON.stringify({ s: rows })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+let step = 0;
+async function check(name, fn) {
+  step++;
+  try {
+    await fn();
+    console.log(`ok ${step} - ${name}`);
+  } catch (e) {
+    console.log(`not ok ${step} - ${name}\n  ${String(e.message).split('\n').join('\n  ')}`);
+    process.exitCode = 1;
+    throw e;
+  }
+}
+
+(async () => {
+  const server = await serve();
+  const BASE = `http://localhost:${server.address().port}/`;
+  const browser = await chromium.launch();
+  const errors = [];
+  const newPage = async (ctx) => {
+    const p = await ctx.newPage();
+    p.on('pageerror', (e) => errors.push(e.message));
+    p.on('console', (m) => m.type() === 'error' && !/favicon|Failed to load resource|Failed to load data/.test(m.text()) && errors.push(m.text()));
+    p.on('dialog', (d) => d.accept(d.type() === 'prompt' ? (d.message().includes('ERASE') ? 'ERASE' : d.defaultValue()) : undefined));
+    return p;
+  };
+  const ctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+  const p = await newPage(ctx);
+  await p.clock.install({ time: new Date('2026-12-17T15:00:00Z') });
+  const state = () => p.evaluate(() => window.workmate.state());
+  const shot = (n) => SHOTS && p.screenshot({ path: path.join(SHOTS, `${String(step).padStart(2, '0')}-${n}.png`) });
+  const tab = (v) => p.click(`.tabbar [data-view=${v}]`);
+  const submitSheet = () => p.click('#sheet form button[type=submit]');
+
+  try {
+    await check('welcome screen loads', async () => {
+      await p.goto(BASE);
+      await p.waitForSelector('.welcome');
+      await shot('welcome');
+    });
+
+    await check('set up delivery job with pay schedules and a rate change', async () => {
+      await p.fill('[name=name]', 'Griffin');
+      await p.click('text=Set up my delivery job');
+      await p.fill('[name=rate]', '12.76');
+      await p.fill('[name=perDelivery]', '1.80');
+      await p.click('[data-action=rc-add]');
+      await p.fill('[name=rc_from]', '2027-01-12');
+      await p.fill('[name=rc_perDelivery]', '1.30');
+      await p.fill('[name=w_anchor]', '2026-12-21');
+      await p.fill('[name=m_anchor]', '2026-12-23');
+      await p.fill('[name=m_lag]', '2');
+      const preview = await p.textContent('[data-sched=w] [data-preview]');
+      assert.match(preview, /Mon 21 Dec/);
+      await submitSheet();
+      const st = await state();
+      assert.equal(st.jobs.length, 1);
+      assert.equal(st.jobs[0].pay.wage.every, 4);
+      assert.equal(st.jobs[0].pay.mileage.lag, 2);
+      assert.equal(st.jobs[0].rateChanges[0].perDelivery, 1.3);
+      assert.equal(st.settings.name, 'Griffin');
+    });
+
+    await check('rota link adds shifts, skips duplicates, creates Rush/Late types', async () => {
+      const rows = [['2026-12-14', '17:00', 'R'], ['2026-12-15', '16:30', 'L'], ['2026-12-16', '16:30', 'L'], ['2026-12-17', '16:30', 'L'], ['2026-12-18', '17:15', 'R'], ['2026-12-20', '17:00', 'Close']];
+      await p.goto(rotaLink(BASE, rows));
+      await p.waitForSelector('[data-form=rota]');
+      await shot('rota-import');
+      await submitSheet();
+      let st = await state();
+      assert.equal(st.shifts.length, 6);
+      assert.deepEqual(st.templates.map((t) => t.name).sort(), ['Close', 'Late', 'Rush']);
+      assert.equal(new URL(await p.evaluate(() => location.href)).hash, '');
+      await p.goto(rotaLink(BASE, rows.slice(0, 2)));
+      await p.waitForSelector('[data-form=rota]');
+      assert.equal(await p.locator('.rota-line.dup').count(), 2);
+      await submitSheet();
+      st = await state();
+      assert.equal(st.shifts.length, 6, 'duplicates must not be added');
+    });
+
+    await check('nudge fills in past shifts; a 0-drop shift stops nagging', async () => {
+      await p.waitForSelector('.nudge');
+      const counts = ['12', '15', '0'];
+      for (const c of counts) {
+        await p.click('.nudge:not(.subtle)');
+        await p.fill('[name=count]', c);
+        if (c !== '0') { await p.fill('[name=cashTips]', '5'); await p.fill('[name=cardTips]', '3.5'); }
+        await submitSheet();
+        await p.waitForTimeout(250);
+      }
+      assert.equal(await p.locator('.nudge:not(.subtle)').count(), 0, 'nudge should be gone');
+    });
+
+    await check('clock in for the scheduled shift, log drops and tips, undo', async () => {
+      await p.clock.setFixedTime(new Date('2026-12-17T16:28:00Z'));
+      await p.click('[data-action=clock-in][data-id]');
+      for (let i = 0; i < 6; i++) await p.click('.drop-btn');
+      await p.click('.toast button');
+      await p.click('[data-action=tip-quick][data-v="3"]');
+      // Drop 6 now has a £3 cash tip; give it a TipJar tip too, then add drop 7 with its own tip.
+      await p.click('[data-action=tip]');
+      await p.check('[name=tipType][value=card]');
+      await p.fill('[name=amount]', '1');
+      await submitSheet();
+      await p.click('.drop-btn');
+      await p.click('[data-action=tip]');
+      await p.check('[name=tipType][value=card]');
+      await p.fill('[name=amount]', '2.50');
+      await submitSheet();
+      await p.click('[data-action=undo-drop]');
+      await p.click('[data-action=odo]');
+      await p.fill('[name=odoStart]', '52010');
+      await submitSheet();
+      const st = await state();
+      const s = st.shifts.find((x) => x.id === st.live.shiftId);
+      assert.equal(s.date, '2026-12-17');
+      assert.equal(s.delivery.count, 6);
+      assert.equal(s.delivery.cashTips, 3, 'cash tip on drop 6 kept');
+      assert.equal(s.delivery.cardTips, 1, "undone drop 7 took only its own TipJar tip");
+      // Undo drop 6, which had both kinds of tip
+      await p.click('[data-action=undo-drop]');
+      const s2 = (await state()).shifts.find((x) => x.id === s.id);
+      assert.equal(s2.delivery.cashTips, 0);
+      assert.equal(s2.delivery.cardTips, 0);
+      await p.click('.drop-btn');
+      await shot('live');
+    });
+
+    await check('app reload mid-shift keeps the live shift', async () => {
+      await p.reload();
+      await p.waitForSelector('.live');
+      assert.equal(await p.textContent('#drop-count'), '6');
+    });
+
+    await check('clock out after midnight: hours and wrapped summary', async () => {
+      await p.clock.setFixedTime(new Date('2026-12-18T00:40:00Z'));
+      await p.click('[data-action=clock-out]');
+      await p.fill('[name=odoEnd]', '52061');
+      await submitSheet();
+      await p.waitForSelector('.wrapped');
+      await shot('wrapped');
+      const st = await state();
+      const s = st.shifts.find((x) => x.date === '2026-12-17' && x.actualEnd);
+      assert.equal(st.live, null);
+      assert.equal(s.end, '00:40');
+      const hours = (new Date(s.actualEnd) - new Date(s.actualStart)) / 36e5;
+      assert.equal(hours.toFixed(2), '8.20');
+      assert.match(await p.textContent('.wrapped'), /8h 12m/);
+      await p.click('.wrapped [data-action=close-sheet]');
+    });
+
+    await check('calendar: paint a shift type on and off, day sheet, payday markers', async () => {
+      await tab('calendar');
+      await p.click('[data-action=paint] >> nth=0');
+      await p.click('[data-date="2026-12-29"]');
+      assert.equal((await state()).shifts.filter((s) => s.date === '2026-12-29').length, 1);
+      await p.click('[data-date="2026-12-29"]');
+      assert.equal((await state()).shifts.filter((s) => s.date === '2026-12-29').length, 0);
+      await p.click('[data-action=paint] >> nth=0');
+      assert.ok(await p.locator('[data-date="2026-12-21"] .payday').count(), 'wage payday marked');
+      assert.ok(await p.locator('[data-date="2026-12-23"] .payday').count(), 'mileage payday marked');
+      await p.click('[data-date="2026-12-24"]');
+      await p.waitForSelector('#sheet:not([hidden])');
+      await p.click('.sheet-close');
+      await shot('rota');
+    });
+
+    await check('shift type with icon, all-day leave does not count as work', async () => {
+      await p.click('.chip.add');
+      await p.click('[data-action=type-preset] >> text=Annual leave');
+      await submitSheet();
+      await p.click('[data-action=paint] >> text=Annual leave');
+      await p.click('[data-date="2026-12-31"]');
+      await p.click('[data-action=paint] >> text=Annual leave');
+      const st = await state();
+      const leave = st.shifts.find((s) => s.date === '2026-12-31');
+      assert.equal(leave.allDay, true);
+      assert.equal(leave.off, true);
+    });
+
+    await check('phone calendar file has reminders and all-day events', async () => {
+      await p.click('[data-action=sync-calendar]');
+      const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-action=do-export-ics]')]);
+      const ics = fs.readFileSync(await dl.path(), 'utf8');
+      assert.match(ics, /BEGIN:VCALENDAR/);
+      assert.match(ics, /TRIGGER:-PT60M/);
+      assert.match(ics, /DTSTART;VALUE=DATE:20261231/);
+      assert.equal((ics.match(/BEGIN:VEVENT/g) || []).length, (ics.match(/END:VEVENT/g) || []).length);
+    });
+
+    await check('pay tab: expected amounts and "actually got" check', async () => {
+      await tab('pay');
+      await p.waitForSelector('.pay-card');
+      await shot('pay');
+      const st = await state();
+      // Mileage paid 23 Dec covers Tue 15 – Mon 21: 15 + 12 + 6 drops at £1.80
+      const text = await p.textContent('main');
+      assert.match(text, /Mileage pay/);
+      assert.match(text, /£59\.40/, 'mileage for 15–21 Dec: 33 drops × £1.80 (TipJar paid by the app, so not included)');
+      assert.match(text, /£321\.55/, 'wages to 20 Dec: (4 + 6.5 + 6.5 + 8.2)h × £12.76');
+      assert.ok(st.jobs[0].pay);
+    });
+
+    await check('stats: every period renders', async () => {
+      await tab('stats');
+      for (const per of ['week', 'month', 'tax', 'year', 'all']) {
+        await p.click(`[data-p=${per}]`);
+        await p.waitForSelector('.hero-money');
+        await p.click('.bar >> nth=0');
+      }
+      await p.click('[data-p=month]');
+      await shot('stats');
+    });
+
+    await check('settings screen and job edit keep data intact', async () => {
+      await tab('settings');
+      await p.click('[data-action=edit-job]');
+      await submitSheet();
+      const st = await state();
+      assert.equal(st.jobs[0].rateChanges.length, 1);
+      assert.equal(st.jobs[0].pay.mileage.anchor, '2026-12-23');
+      await shot('you');
+    });
+
+    await check('backup → erase → restore gives back identical data', async () => {
+      const before = await state();
+      const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-action=export-backup]')]);
+      const file = await dl.path();
+      await p.click('[data-action=reset]');
+      await p.waitForSelector('.welcome');
+      assert.equal((await state()).shifts.length, 0);
+      await p.setInputFiles('#import-file', file);
+      await p.waitForTimeout(300);
+      const after = await state();
+      const strip = (s) => JSON.stringify({ ...s, settings: { ...s.settings, lastBackup: 0 } });
+      assert.equal(strip(after), strip(before));
+    });
+
+    await check('safety copies exist and can be restored', async () => {
+      await tab('settings');
+      await p.click('[data-action=safety-copies]');
+      await p.waitForSelector('[data-action=restore-snapshot]');
+      const n = await p.locator('[data-action=restore-snapshot]').count();
+      assert.ok(n >= 1);
+      await p.click('[data-action=restore-snapshot] >> nth=0');
+      await p.waitForTimeout(400);
+      assert.ok((await state()).shifts.length > 0);
+    });
+
+    await check('two open copies (Chrome tab + installed app) do not overwrite each other', async () => {
+      const p2 = await newPage(ctx);
+      await p2.goto(BASE);
+      await p2.waitForSelector('.page-head');
+      await p2.evaluate(() => {
+        const st = window.workmate.state();
+        st.shifts.push({ id: 'from-tab-2', jobId: st.jobs[0].id, date: '2027-01-05', start: '17:00', end: '21:00', breakMins: 0 });
+        window.workmate.save();
+      });
+      await p.waitForTimeout(200);
+      // Now the first copy saves something unrelated
+      await tab('settings');
+      await p.fill('[data-key=weeklyGoal]', '300');
+      await p.press('[data-key=weeklyGoal]', 'Tab');
+      const saved = JSON.parse(await p.evaluate(() => localStorage.getItem('workmate.v1')));
+      assert.ok(saved.shifts.some((s) => s.id === 'from-tab-2'), 'shift added in the other copy survived');
+      assert.equal(saved.settings.weeklyGoal, 300);
+      await p2.close();
+    });
+
+    await check('unreadable saved data is set aside, not overwritten', async () => {
+      const p3 = await newPage(await browser.newContext({ serviceWorkers: 'block' }));
+      await p3.goto(BASE);
+      await p3.evaluate(() => localStorage.setItem('workmate.v1', '{broken json'));
+      const alerts = [];
+      p3.removeAllListeners('dialog');
+      p3.on('dialog', (d) => { alerts.push(d.message()); d.accept(); });
+      await p3.reload();
+      await p3.waitForTimeout(300);
+      assert.ok(alerts.some((a) => /set aside/.test(a)));
+      const keys = await p3.evaluate(() => Object.keys(localStorage));
+      assert.ok(keys.some((k) => k.startsWith('workmate.v1.unreadable.')));
+      await p3.close();
+    });
+
+    await check('data survives a full reload', async () => {
+      const before = (await state()).shifts.length;
+      await p.reload();
+      await p.waitForSelector('.page-head');
+      assert.equal((await state()).shifts.length, before);
+    });
+
+    await check('light mode renders', async () => {
+      await p.emulateMedia({ colorScheme: 'light' });
+      await tab('home');
+      await shot('light-today');
+      await p.emulateMedia({ colorScheme: 'dark' });
+    });
+
+    await check('no errors anywhere in the run', async () => {
+      assert.deepEqual(errors, []);
+    });
+  } catch {
+    // failure already reported
+  } finally {
+    await browser.close();
+    server.close();
+    console.log(process.exitCode ? '\nFAILED' : `\nAll ${step} checks passed`);
+  }
+})();

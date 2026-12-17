@@ -1,0 +1,11 @@
+{
+  "name": "workmate",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/unit.test.mjs && node tests/e2e.cjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.49.0"
+  }
+}
