@@ -23,24 +23,31 @@ export function shiftsCsv(shifts) {
 }
 
 const icsDate = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}00`;
+const icsDay = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
 const icsText = (s) => String(s || '').replace(/[\\,;]/g, (c) => '\\' + c).replace(/\n/g, '\\n');
 
 export function shiftsIcs(shifts) {
   const stamp = icsDate(new Date());
-  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//WorkMate//Shifts//EN', 'CALSCALE:GREGORIAN'];
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//WorkMate//Shifts//EN', 'CALSCALE:GREGORIAN', 'X-WR-CALNAME:WorkMate shifts'];
   for (const s of shifts) {
     const job = jobById(s.jobId);
     const tpl = templateById(s.templateId);
     const { start, end } = shiftTimes(s);
+    const title = tpl?.name ? (s.off ? tpl.name : `${tpl.name} · ${job?.name || 'Shift'}`) : job?.name || 'Shift';
+    // Reminder: the shift type's setting, else the default from Settings. '' / 'none' = no reminder.
+    const rem = tpl?.reminder ?? state.settings.reminder ?? 60;
     lines.push(
       'BEGIN:VEVENT',
       `UID:${s.id}@workmate`,
       `DTSTAMP:${stamp}`,
-      `DTSTART:${icsDate(start)}`,
-      `DTEND:${icsDate(end)}`,
-      `SUMMARY:${icsText([job?.name, tpl?.name].filter(Boolean).join(' – ') || 'Shift')}`,
+      ...(s.allDay
+        ? [`DTSTART;VALUE=DATE:${icsDay(start)}`, `DTEND;VALUE=DATE:${icsDay(end)}`, 'TRANSP:TRANSPARENT']
+        : [`DTSTART:${icsDate(start)}`, `DTEND:${icsDate(end)}`]),
+      `SUMMARY:${icsText(title)}`,
       ...(s.notes ? [`DESCRIPTION:${icsText(s.notes)}`] : []),
-      'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:Shift starting soon', 'TRIGGER:-PT1H', 'END:VALARM',
+      ...(rem !== '' && rem !== 'none' && rem !== undefined && rem !== null
+        ? ['BEGIN:VALARM', 'ACTION:DISPLAY', `DESCRIPTION:${icsText(title)}`, `TRIGGER:-PT${Number(rem)}M`, 'END:VALARM']
+        : []),
       'END:VEVENT'
     );
   }

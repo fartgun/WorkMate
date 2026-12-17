@@ -1,5 +1,7 @@
 import { state, update, save, onChange, jobById, templateById, shiftById, replaceAll } from './store.js';
-import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles } from './calc.js';
+import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn } from './calc.js';
+import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
+import { SHIFT_ICONS, iconSvg } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName } from './exporters.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
@@ -10,11 +12,12 @@ const $main = document.getElementById('main');
 const $sheet = document.getElementById('sheet');
 const $sheetBody = document.getElementById('sheet-body');
 const $toast = document.getElementById('toast');
+const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const ui = {
   view: 'home',
   calMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
-  paint: null, // template id when quick-add painting
+  paint: null,
   statsPeriod: 'week',
   statsOffset: 0,
   statsJob: 'all',
@@ -28,23 +31,84 @@ const money = (n) => {
     return (n || 0).toFixed(2);
   }
 };
+const moneyRound = (n) => {
+  try {
+    return new Intl.NumberFormat(undefined, { style: 'currency', currency: state.settings.currency, maximumFractionDigits: 0 }).format(n || 0);
+  } catch {
+    return Math.round(n || 0).toString();
+  }
+};
 const unit = () => state.settings.distanceUnit;
 const jobsById = () => Object.fromEntries(state.jobs.map((j) => [j.id, j]));
-const jobColor = (s) => templateById(s.templateId)?.color || jobById(s.jobId)?.color || '#64748b';
+const jobColor = (s) => templateById(s.templateId)?.color || jobById(s.jobId)?.color || '#8a8174';
+const tipLabel = (job) => job?.appTipLabel || 'Card / app';
 const timeRange = (s) => {
   const { start, end } = shiftTimes(s);
   return `${fmtTime(start)} – ${s.actualStart && !s.actualEnd ? 'now' : fmtTime(end)}`;
 };
 const liveShift = () => (state.live ? shiftById(state.live.shiftId) : null);
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const daysUntil = (key) => Math.round((parseKey(key) - parseKey(todayKey())) / 864e5);
+const whenLabel = (key) => {
+  const n = daysUntil(key);
+  if (n === 0) return 'today';
+  if (n === 1) return 'tomorrow';
+  if (n > 1 && n < 7) return `in ${n} days`;
+  if (n < 0) return fmtDate(parseKey(key));
+  return `in ${n} days`;
+};
+const countUp = (value, fmt = 'money') => `<span data-count="${value}" data-fmt="${fmt}">${fmt === 'money' ? money(value) : fmt === 'round' ? moneyRound(value) : value}</span>`;
+
+// ---------- icons (hand-drawn set, stroke 2) ----------
+const ICONS = {
+  flame: '<path d="M12 3c1 3 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3.5 2-4.5.2 1.5 1 2.5 2 2.5 0-3-1-5 1-8z"/>',
+  coin: '<circle cx="12" cy="12" r="8"/><path d="M14.5 9.5A2.5 2.5 0 0 0 12 8c-1.5 0-2.5.8-2.5 2s1 1.6 2.5 2 2.5.8 2.5 2-1 2-2.5 2a2.5 2.5 0 0 1-2.5-1.5M12 6.5V8M12 16v1.5"/>',
+  pen: '<path d="M4 20l4-1 11-11-3-3L5 16z"/><path d="M14 6l3 3"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  trophy: '<path d="M8 4h8v5a4 4 0 0 1-8 0zM8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8 20h8"/>',
+};
+const icon = (n, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[n]}</svg>`;
 
 // ---------- rendering ----------
-function render() {
-  const views = { home: viewHome, calendar: viewCalendar, stats: viewStats, settings: viewSettings };
-  $main.innerHTML = views[ui.view]();
+const VIEWS = { home: viewHome, calendar: viewCalendar, pay: viewPay, stats: viewStats, settings: viewSettings };
+function render(animate = false) {
+  $main.classList.toggle('enter', animate);
+  $main.innerHTML = VIEWS[ui.view]();
   document.querySelectorAll('.tabbar [data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === ui.view));
   tick();
+  if (animate) runCountUps();
 }
-onChange(render);
+onChange(() => render(false));
+
+function go(view) {
+  const run = () => {
+    ui.view = view;
+    if (view !== 'calendar') ui.paint = null;
+    render(true);
+    window.scrollTo(0, 0);
+  };
+  if (document.startViewTransition && !reduceMotion) document.startViewTransition(run);
+  else run();
+}
+
+function runCountUps() {
+  if (reduceMotion) return;
+  document.querySelectorAll('[data-count]').forEach((el) => {
+    const target = Number(el.dataset.count);
+    const fmt = el.dataset.fmt;
+    if (!target) return;
+    const t0 = performance.now();
+    const dur = 700;
+    const f = (v) => (fmt === 'money' ? money(v) : fmt === 'round' ? moneyRound(v) : Math.round(v));
+    const step = (t) => {
+      const k = Math.min(1, (t - t0) / dur);
+      const e = 1 - Math.pow(1 - k, 3);
+      el.textContent = f(target * e);
+      if (k < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
 
 function tick() {
   const s = liveShift();
@@ -63,80 +127,153 @@ function shiftRow(s, { showDate = true } = {}) {
   const tpl = templateById(s.templateId);
   const p = shiftPay(s, job);
   const worked = isWorked(s);
-  const title = [showDate ? fmtDate(parseKey(s.date)) : null, tpl?.name || job?.name || 'Shift'].filter(Boolean).join(' · ');
-  const sub = [timeRange(s), state.jobs.length > 1 || tpl ? job?.name : null, job?.delivery && worked ? `${p.deliveries} drops` : null].filter(Boolean).join(' · ');
-  return `<button class="shift-row" data-action="edit-shift" data-id="${s.id}">
-    <span class="swatch" style="background:${jobColor(s)}"></span>
-    <span class="grow"><span class="title">${esc(title)}${s.actualStart && !s.actualEnd ? ' <span class="badge live-badge">LIVE</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
-    <span class="right"><span class="${worked ? '' : 'muted'}">${money(p.total)}</span><small>${fmtHours(p.hours)}</small></span>
+  const d = parseKey(s.date);
+  const live = s.actualStart && !s.actualEnd;
+  const sub = [s.allDay ? 'All day' : timeRange(s), state.jobs.length > 1 ? job?.name : null, job?.delivery && worked ? plural(p.deliveries, 'drop') : null].filter(Boolean).join(' · ');
+  return `<button class="row" data-action="edit-shift" data-id="${s.id}" style="--c:${jobColor(s)}">
+    ${showDate ? `<span class="datebox"><b>${d.getDate()}</b><small>${d.toLocaleDateString(undefined, { weekday: 'short' })}</small></span>` : '<span class="tick"></span>'}
+    <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
+    ${s.off ? `<span class="type-ic sm">${iconSvg(tpl?.icon)}</span>` : `<span class="amt ${worked ? '' : 'planned'}">${money(p.total)}<small>${fmtHours(p.hours)}</small></span>`}
   </button>`;
 }
 
+// ---------- derived data ----------
+function needsDetails() {
+  const now = new Date();
+  const cutoff = dateKey(addDays(now, -21));
+  return state.shifts
+    .filter((s) => !s.off && jobById(s.jobId)?.delivery && s.date >= cutoff && !(s.actualStart && !s.actualEnd) && !s.skipDetails)
+    .filter((s) => shiftTimes(s).end < now && !num(s.delivery?.count))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function weekStreak() {
+  const ws = state.settings.weekStart;
+  const weeks = new Set(state.shifts.filter((s) => isWorked(s)).map((s) => dateKey(startOfWeek(parseKey(s.date), ws))));
+  let w = startOfWeek(new Date(), ws);
+  if (!weeks.has(dateKey(w))) w = addDays(w, -7); // this week not started yet – don't break the streak
+  let n = 0;
+  while (weeks.has(dateKey(w))) {
+    n++;
+    w = addDays(w, -7);
+  }
+  return n;
+}
+
+function payItems(fromKey, toKey) {
+  const items = [];
+  for (const job of state.jobs) {
+    for (const stream of payStreams(job)) {
+      for (const period of periodsBetween(stream.schedule, parseKey(fromKey), parseKey(toKey))) {
+        items.push({ stream, period, amt: periodAmount(stream, period, state.shifts), key: streamKey(stream, period) });
+      }
+    }
+  }
+  return items.sort((a, b) => a.period.payday.localeCompare(b.period.payday));
+}
+
+const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length);
+
 // ---------- HOME ----------
+function greeting() {
+  const h = new Date().getHours();
+  const part = h < 5 ? 'Late one' : h < 12 ? 'Morning' : h < 17 ? 'Afternoon' : 'Evening';
+  const name = state.settings.name?.trim();
+  return `${part}${name ? `, ${esc(name)}` : ''}.`;
+}
+
 function viewHome() {
   if (!state.jobs.length) return viewWelcome();
   const live = liveShift();
-  let html = live ? liveCard(live) : startCard();
-
-  // This week
   const ws = startOfWeek(new Date(), state.settings.weekStart);
   const weekShifts = shiftsBetween(state.shifts, dateKey(ws), dateKey(addDays(ws, 6)));
-  const worked = weekShifts.filter((s) => isWorked(s));
-  const sum = summarize(worked, jobsById());
-  const planned = summarize(weekShifts.filter((s) => !isWorked(s)), jobsById());
-  const anyDelivery = state.jobs.some((j) => j.delivery);
-  html += `<section class="card" data-action="go" data-view="stats">
-    <div class="card-head"><h3>This week</h3><span class="muted">${fmtDate(ws, { day: 'numeric', month: 'short' })} – ${fmtDate(addDays(ws, 6), { day: 'numeric', month: 'short' })}</span></div>
-    <div class="stat-grid">
-      <div><b>${money(sum.total)}</b><span>earned</span></div>
-      <div><b>${fmtHours(sum.hours)}</b><span>worked</span></div>
-      ${anyDelivery ? `<div><b>${sum.deliveries}</b><span>deliveries</span></div><div><b>${money(sum.tips)}</b><span>tips</span></div>` : `<div><b>${money(sum.perHour)}</b><span>per hour</span></div><div><b>${sum.shifts}</b><span>shifts</span></div>`}
+  const sum = summarize(weekShifts.filter((s) => isWorked(s)), jobsById());
+  const goal = num(state.settings.weeklyGoal);
+  const streak = weekStreak();
+
+  let html = `<header class="page-head">
+    <p class="eyebrow">${fmtDate(new Date(), { weekday: 'long', day: 'numeric', month: 'long' })}</p>
+    <h1>${greeting()}</h1>
+  </header>`;
+
+  // Week strip
+  html += `<section class="week-strip" data-action="go" data-view="stats">
+    <div class="ws-top">
+      <div><span class="ws-amt">${countUp(sum.total, 'round')}</span><span class="ws-of">${goal ? ` of ${moneyRound(goal)}` : ' this week'}</span></div>
+      ${streak >= 2 ? `<span class="streak">${icon('flame')}${streak}-week streak</span>` : ''}
     </div>
-    ${planned.shifts ? `<p class="muted small">+ ${planned.shifts} more shift${planned.shifts > 1 ? 's' : ''} planned (${fmtHours(planned.hours)}, ~${money(planned.total)} before tips)</p>` : ''}
+    ${goal ? `<div class="meter"><i style="width:${Math.min(100, (sum.total / goal) * 100)}%"></i></div>` : ''}
+    <div class="ws-facts"><span>${fmtHours(sum.hours)}</span>${state.jobs.some((j) => j.delivery) ? `<span>${plural(sum.deliveries, 'drop')}</span><span>${money(sum.tips)} tips</span>` : `<span>${plural(sum.shifts, 'shift')}</span>`}</div>
   </section>`;
 
-  // Upcoming
+  // Nudge for shifts missing their numbers
+  const missing = needsDetails();
+  if (missing.length && !live) {
+    const s = missing[missing.length - 1];
+    html += `<button class="nudge" data-action="quick-fill" data-id="${s.id}">
+      ${icon('pen')}
+      <span class="grow"><b>${missing.length === 1 ? 'One shift needs its numbers' : `${missing.length} shifts need their numbers`}</b><small>${fmtDate(parseKey(s.date))} · takes 10 seconds</small></span>
+      ${icon('arrow')}
+    </button>`;
+  }
+
+  html += live ? liveCard(live) : startCard();
+
+  // Next payday
+  if (hasPaySetup()) {
+    const next = payItems(todayKey(), dateKey(addDays(new Date(), 70))).filter((x) => x.amt.worked + x.amt.planned > 0).slice(0, 2);
+    if (next.length) {
+      html += `<section class="pay-peek" data-action="go" data-view="pay">
+        ${next.map((x) => `<div><p class="eyebrow">${esc(streamLabel(x.stream))} · ${whenLabel(x.period.payday)}</p><b>${money(x.amt.worked)}</b>${x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : ''}</div>`).join('')}
+      </section>`;
+    }
+  } else if (state.shifts.length > 2) {
+    html += `<button class="nudge subtle" data-action="edit-job" data-id="${state.jobs[0].id}" data-focus="pay">${icon('coin')}<span class="grow"><b>Know when you get paid</b><small>Set your paydays to see what's coming in</small></span>${icon('arrow')}</button>`;
+  }
+
   const now = new Date();
   const upcoming = state.shifts
     .filter((s) => !s.actualStart && shiftTimes(s).start > now)
     .sort((a, b) => shiftTimes(a).start - shiftTimes(b).start)
-    .slice(0, 6);
-  html += `<section class="card"><div class="card-head"><h3>Upcoming</h3><button class="link" data-action="new-shift">+ Add</button></div>
-    ${upcoming.length ? upcoming.map((s) => shiftRow(s)).join('') : '<p class="muted">Nothing scheduled. Add shifts from the Calendar tab.</p>'}
+    .slice(0, 5);
+  html += `<section class="block"><div class="block-head"><h2>Coming up</h2><button class="link" data-action="new-shift">Add shift</button></div>
+    ${upcoming.length ? upcoming.map((s) => shiftRow(s)).join('') : '<p class="empty">Nothing on the rota. Add shifts from the calendar.</p>'}
   </section>`;
-
-  // Recent
-  const recent = state.shifts
-    .filter((s) => isWorked(s) && s.id !== live?.id)
-    .sort((a, b) => shiftTimes(b).start - shiftTimes(a).start)
-    .slice(0, 3);
-  if (recent.length) html += `<section class="card"><div class="card-head"><h3>Recent</h3></div>${recent.map((s) => shiftRow(s)).join('')}</section>`;
   return html;
 }
 
 function viewWelcome() {
-  return `<section class="card welcome">
-    <h2>Welcome to WorkMate</h2>
-    <p class="muted">Your shift planner and pay tracker. Everything is stored on this device only.</p>
-    <p>Start by adding the job you work. You can add more jobs later.</p>
-    <button class="btn primary block" data-action="new-job" data-preset="delivery">Add a delivery driving job</button>
-    <button class="btn block" data-action="new-job">Add another kind of job</button>
-    <button class="btn ghost block" data-action="import">Restore from a backup</button>
+  return `<section class="welcome">
+    <div class="mark big">${document.getElementById('brand-mark').innerHTML}</div>
+    <h1>Work<span>Mate</span></h1>
+    <p>Your rota, your pay, your tips. All in one place, and it's all yours: nothing leaves this phone.</p>
+    <form data-form="welcome">
+      ${field('What should I call you?', `<input name="name" placeholder="Your name" autocomplete="given-name" value="${esc(state.settings.name || '')}">`)}
+      <button class="btn primary block" name="preset" value="delivery">Set up my delivery job</button>
+      <button class="btn block" name="preset" value="">Set up a different job</button>
+    </form>
+    <button class="link center-link" data-action="import">Restore from a backup</button>
   </section>`;
 }
 
 function startCard() {
   const today = todayKey();
   const now = new Date();
-  // Scheduled shifts today (or started within the last few hours) not yet clocked
   const candidates = state.shifts
-    .filter((s) => !s.actualStart && (s.date === today || s.date === dateKey(addDays(now, -1))))
+    .filter((s) => !s.actualStart && !s.off && !s.allDay && (s.date === today || s.date === dateKey(addDays(now, -1))))
     .filter((s) => shiftTimes(s).end > now)
     .sort((a, b) => shiftTimes(a).start - shiftTimes(b).start);
-  return `<section class="card start">
-    <h3>Ready to work?</h3>
-    ${candidates.map((s) => `<button class="btn primary block" data-action="clock-in" data-id="${s.id}">Start ${esc(templateById(s.templateId)?.name || jobById(s.jobId)?.name || 'shift')} · ${timeRange(s)}</button>`).join('')}
-    ${state.jobs.map((j) => `<button class="btn ${candidates.length ? '' : 'primary'} block" data-action="clock-in" data-job="${j.id}"><span class="swatch" style="background:${j.color}"></span> Start ${candidates.length ? 'unscheduled ' : ''}${esc(j.name)} shift now</button>`).join('')}
+  const first = candidates[0];
+  return `<section class="start">
+    ${first ? `<button class="go-btn" data-action="clock-in" data-id="${first.id}">
+        <span class="go-label">Start shift</span>
+        <span class="go-sub">${esc(templateById(first.templateId)?.name || jobById(first.jobId)?.name)} · ${timeRange(first)}</span>
+      </button>` : ''}
+    <div class="start-alt">
+      ${state.jobs.map((j) => `<button class="${first ? 'chip-btn' : 'go-btn'}" data-action="clock-in" data-job="${j.id}" style="--c:${j.color}">
+        ${first ? `Start ${esc(j.name)} off-rota` : `<span class="go-label">Start shift</span><span class="go-sub">${esc(j.name)} · now</span>`}
+      </button>`).join('')}
+    </div>
   </section>`;
 }
 
@@ -144,28 +281,29 @@ function liveCard(s) {
   const job = jobById(s.jobId);
   const d = s.delivery || {};
   const p = shiftPay(s, job);
-  const drops = (d.drops || []).slice(-5).reverse();
-  return `<section class="card live">
-    <div class="live-head"><span class="dot"></span> On shift · ${esc(job?.name || '')}</div>
-    <div class="elapsed" data-elapsed="${s.actualStart}">0:00:00</div>
-    <div class="muted center">Started ${fmtTime(new Date(s.actualStart))}${s.breakMins ? ` · ${s.breakMins}m break` : ''} · <b data-live-earned>${money(p.total)}</b> so far</div>
+  const drops = (d.drops || []).slice(-4).reverse();
+  return `<section class="live">
+    <div class="live-top"><span class="pulse"></span>On shift<span class="live-since">since ${fmtTime(new Date(s.actualStart))}</span></div>
+    <div class="live-numbers">
+      <div class="timer" data-elapsed="${s.actualStart}">0:00:00</div>
+      <div class="earned"><b data-live-earned>${money(p.total)}</b><small>earned so far</small></div>
+    </div>
     ${job?.delivery ? `
-      <div class="stat-grid three">
-        <div><b>${num(d.count)}</b><span>deliveries</span></div>
-        <div><b>${money(p.tips)}</b><span>tips</span></div>
-        <div><b>${p.hours > 0.1 ? (num(d.count) / p.hours).toFixed(1) : '–'}</b><span>per hour</span></div>
+      <button class="drop-btn" data-action="drop">
+        <span class="drop-count" id="drop-count">${num(d.count)}</span>
+        <span class="drop-label">${num(d.count) ? 'Tap after each drop' : 'Tap after your first drop'}</span>
+        <span class="drop-plus">+1</span>
+      </button>
+      <div class="live-actions">
+        <button data-action="tip"><b>${money(p.tips)}</b><small>Add tip</small></button>
+        <button data-action="odo"><b>${d.odoStart ? esc(d.odoStart) : '—'}</b><small>Odometer</small></button>
+        <button data-action="undo-drop" ${num(d.count) ? '' : 'disabled'}><b>↶</b><small>Undo</small></button>
       </div>
-      <button class="btn huge primary block" data-action="drop">+1 Delivery</button>
-      <div class="btn-row">
-        <button class="btn" data-action="tip">+ Tip</button>
-        <button class="btn" data-action="odo">${d.odoStart ? `Odo ${esc(d.odoStart)}` : 'Odometer'}</button>
-        <button class="btn" data-action="undo-drop" ${num(d.count) ? '' : 'disabled'}>Undo</button>
-      </div>
-      ${drops.length ? `<ul class="drops">${drops.map((x, i) => `<li><span>#${num(d.count) - i}</span><span class="muted">${fmtTime(new Date(x.at))}</span><span>${x.tip ? `${money(x.tip)} ${x.tipType}` : '<span class="muted">no tip</span>'}</span></li>`).join('')}</ul>` : ''}
+      ${drops.length ? `<ol class="drop-log">${drops.map((x, i) => `<li><span>Drop ${num(d.count) - i}</span><span>${fmtTime(new Date(x.at))}</span><span class="${x.tip ? 'tipped' : ''}">${x.tip ? `+${money(x.tip)} ${x.tipType === 'cash' ? 'cash' : esc(tipLabel(job))}` : '·'}</span></li>`).join('')}</ol>` : ''}
     ` : ''}
-    <div class="btn-row">
-      <button class="btn" data-action="edit-shift" data-id="${s.id}">Edit</button>
-      <button class="btn danger" data-action="clock-out">Clock out</button>
+    <div class="live-foot">
+      <button class="btn ghost" data-action="edit-shift" data-id="${s.id}">Edit</button>
+      <button class="btn stop" data-action="clock-out">Finish shift</button>
     </div>
   </section>`;
 }
@@ -179,6 +317,7 @@ function viewCalendar() {
   const byDate = {};
   for (const s of state.shifts) (byDate[s.date] ||= []).push(s);
   Object.values(byDate).forEach((arr) => arr.sort((a, b) => shiftTimes(a).start - shiftTimes(b).start));
+  const paydays = new Set(payItems(dateKey(gridStart), dateKey(addDays(gridStart, 42))).map((x) => x.period.payday));
 
   let cells = '';
   for (let i = 0; i < 42; i++) {
@@ -186,67 +325,133 @@ function viewCalendar() {
     if (i === 35 && d.getMonth() !== m.getMonth()) break;
     const k = dateKey(d);
     const list = byDate[k] || [];
-    cells += `<button class="cal-cell${d.getMonth() !== m.getMonth() ? ' dim' : ''}${k === today ? ' today' : ''}" data-action="day" data-date="${k}">
-      <span class="dnum">${d.getDate()}</span>
-      ${list.slice(0, 3).map((s) => `<span class="pill" style="--c:${jobColor(s)}">${esc(templateById(s.templateId)?.short || fmtShort(s))}</span>`).join('')}
+    cells += `<button class="cal-cell${d.getMonth() !== m.getMonth() ? ' dim' : ''}${k === today ? ' today' : ''}${k < today ? ' past' : ''}${d.getDay() === 0 || d.getDay() === 6 ? ' wkend' : ''}" data-action="day" data-date="${k}">
+      <span class="dnum">${d.getDate()}${paydays.has(k) ? '<i class="payday" title="Payday">£</i>' : ''}</span>
+      ${list.slice(0, 3).map((s) => pill(s)).join('')}
     </button>`;
   }
 
   const monthShifts = shiftsBetween(state.shifts, dateKey(m), dateKey(addDays(addMonths(m, 1), -1)));
   const sum = summarize(monthShifts, jobsById());
-  const tpls = state.templates;
 
-  return `<div class="cal-head">
-      <button class="icon-btn" data-action="cal-move" data-n="-1" aria-label="Previous month">‹</button>
-      <button class="cal-title" data-action="cal-today">${m.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}</button>
-      <button class="icon-btn" data-action="cal-move" data-n="1" aria-label="Next month">›</button>
-    </div>
+  return `<header class="page-head row-head">
+      <button class="nav-btn" data-action="cal-move" data-n="-1" aria-label="Previous month">‹</button>
+      <button class="month-title" data-action="cal-today"><span class="eyebrow">${m.getFullYear()}</span>${m.toLocaleDateString(undefined, { month: 'long' })}</button>
+      <button class="nav-btn" data-action="cal-move" data-n="1" aria-label="Next month">›</button>
+    </header>
     <div class="paint-bar">
-      ${tpls.length ? tpls.map((t) => `<button class="chip${ui.paint === t.id ? ' on' : ''}" style="--c:${t.color || jobById(t.jobId)?.color}" data-action="paint" data-id="${t.id}">${esc(t.short || t.name)}</button>`).join('') : ''}
+      ${state.templates.map((t) => `<button class="chip${ui.paint === t.id ? ' on' : ''}" style="--c:${t.color || jobById(t.jobId)?.color}" data-action="paint" data-id="${t.id}">${chipIcon(t)}${esc(t.name)}</button>`).join('')}
       <button class="chip add" data-action="new-template">+ Shift type</button>
     </div>
-    ${ui.paint ? `<p class="hint">Quick add: tap days to add or remove <b>${esc(templateById(ui.paint)?.name)}</b>. Tap the chip again to stop.</p>` : ''}
-    <div class="cal-grid">
+    ${ui.paint ? `<p class="hint">Tap days to add or remove <b>${esc(templateById(ui.paint)?.name)}</b>. Tap the chip again when you're done.</p>` : state.templates.length ? '' : '<p class="hint">Make a shift type (like "Close 5–11") and you can drop it onto days with one tap.</p>'}
+    <div class="cal-grid${ui.paint ? ' painting' : ''}">
       ${weekdayNames(ws, 'narrow').map((w) => `<span class="wd">${w}</span>`).join('')}
       ${cells}
     </div>
-    <section class="card">
-      <div class="stat-grid">
-        <div><b>${sum.shifts}</b><span>shifts</span></div>
-        <div><b>${fmtHours(sum.hours)}</b><span>hours</span></div>
-        <div><b>${money(sum.wage + sum.mileagePay)}</b><span>pay</span></div>
-        <div><b>${money(sum.tips)}</b><span>tips</span></div>
-      </div>
-      <p class="muted small">Totals for ${m.toLocaleDateString(undefined, { month: 'long' })}, including planned shifts (planned shifts have no tips yet).</p>
-    </section>`;
+    <div class="month-sum">
+      <div><b>${sum.shifts}</b><small>shifts</small></div>
+      <div><b>${fmtHours(sum.hours)}</b><small>hours</small></div>
+      <div><b>${moneyRound(sum.wage + sum.mileagePay)}</b><small>pay</small></div>
+      <div><b>${moneyRound(sum.tips)}</b><small>tips</small></div>
+    </div>
+    <p class="fine">Includes planned shifts. <i class="payday">£</i> marks a payday.</p>
+    <button class="btn ghost block" data-action="sync-calendar">Send shifts to phone calendar</button>`;
 }
 
+function pill(s) {
+  const t = templateById(s.templateId);
+  const label = t?.short || (s.allDay ? t?.name || 'All day' : fmtShort(s));
+  return `<span class="pill" style="--c:${jobColor(s)}">${iconSvg(t?.icon)}<span>${esc(label)}</span></span>`;
+}
+const chipIcon = (t) => (SHIFT_ICONS[t.icon] ? iconSvg(t.icon) : '<i></i>');
+
 const fmtShort = (s) => {
-  const d = shiftTimes(s).start;
-  return d.getMinutes() ? hhmm(d) : String(d.getHours());
+  return hhmm(shiftTimes(s).start);
 };
 
 function openDay(key) {
   const list = state.shifts.filter((s) => s.date === key).sort((a, b) => shiftTimes(a).start - shiftTimes(b).start);
-  openSheet(`<h2>${fmtDate(parseKey(key), { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
-    ${list.length ? list.map((s) => shiftRow(s, { showDate: false })).join('') : '<p class="muted">No shifts.</p>'}
-    ${state.templates.length ? `<h4>Add</h4><div class="chip-wrap">${state.templates.map((t) => `<button class="chip" style="--c:${t.color || jobById(t.jobId)?.color}" data-action="add-template-shift" data-id="${t.id}" data-date="${key}">+ ${esc(t.name)}</button>`).join('')}</div>` : ''}
-    <button class="btn primary block" data-action="new-shift" data-date="${key}">+ Custom shift</button>`);
+  const pays = payItems(key, key);
+  openSheet(`<p class="eyebrow">${parseKey(key).getFullYear()}</p><h2>${fmtDate(parseKey(key), { weekday: 'long', day: 'numeric', month: 'long' })}</h2>
+    ${pays.map((x) => `<p class="pay-note">${icon('coin')} Payday: ${esc(streamLabel(x.stream))} · ${money(x.amt.worked + x.amt.planned)}</p>`).join('')}
+    ${list.length ? list.map((s) => shiftRow(s, { showDate: false })).join('') : '<p class="empty">Day off.</p>'}
+    ${state.templates.length ? `<div class="chip-wrap">${state.templates.map((t) => `<button class="chip" style="--c:${t.color || jobById(t.jobId)?.color}" data-action="add-template-shift" data-id="${t.id}" data-date="${key}">${chipIcon(t)}${esc(t.name)}</button>`).join('')}</div>` : ''}
+    <button class="btn block" data-action="new-shift" data-date="${key}">Custom shift</button>`);
 }
 
-function togglePaint(key) {
+function calendarSheet() {
+  const last = state.settings.lastCalendarExport;
+  const changed = last ? state.shifts.filter((s) => s.date >= todayKey()).length : 0;
+  openSheet(`<p class="eyebrow">Phone calendar</p><h2>Put shifts in your calendar</h2>
+    <p>WorkMate makes a calendar file of your upcoming shifts. Open it and your phone adds them to Google or Samsung Calendar, <b>with reminders</b> set by each shift type.</p>
+    <ol class="steps"><li>Tap <b>Send shifts</b> below.</li><li>Open the downloaded file and pick your calendar app.</li><li>Choose which calendar to add them to, then <b>Import</b>/<b>Save</b>.</li></ol>
+    <p class="fine">Tip: in Google Calendar, make a separate calendar called "Work" and import into that. If your rota changes, delete that calendar's old shifts and send them again.${last ? ` Last sent ${fmtDate(new Date(last))}.` : ''}</p>
+    ${field('Reminder for shifts without a shift type', `<select data-change="setting" data-key="reminder">${reminderOptions(state.settings.reminder ?? '60')}</select>`)}
+    <button class="btn primary block" data-action="do-export-ics">Send shifts${changed ? ` (${changed} upcoming)` : ''}</button>`);
+}
+
+function togglePaint(key, cell) {
   const t = templateById(ui.paint);
   if (!t) return;
   const existing = state.shifts.find((s) => s.date === key && s.templateId === t.id);
   if (existing) {
-    if (existing.actualStart || num(existing.delivery?.count)) return toast('That shift has logged data – open the day to delete it.');
+    if (existing.actualStart || num(existing.delivery?.count)) return toast('That shift has logged numbers. Open the day to delete it.');
     update((st) => (st.shifts = st.shifts.filter((s) => s !== existing)));
   } else {
     update((st) => st.shifts.push(shiftFromTemplate(t, key)));
+    navigator.vibrate?.(10);
   }
+  document.querySelector(`[data-date="${key}"]`)?.classList.add('pop');
 }
 
-const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins) });
+const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins), ...(t.allDay ? { allDay: true } : {}), ...(t.off ? { off: true } : {}) });
+
+// ---------- PAY ----------
+function viewPay() {
+  if (!hasPaySetup()) {
+    return `<header class="page-head"><p class="eyebrow">Pay</p><h1>When's it landing?</h1></header>
+      <section class="block">
+        <p>Tell WorkMate how each job pays and it'll show what's coming on each payday, and what you should have got on past ones.</p>
+        <p class="muted">For example: wages every 4 weeks on a Monday, mileage weekly on a Wednesday.</p>
+        ${state.jobs.map((j) => `<button class="btn primary block" data-action="edit-job" data-id="${j.id}" data-focus="pay">Set paydays for ${esc(j.name)}</button>`).join('') || '<p class="muted">Add a job first.</p>'}
+      </section>`;
+  }
+  const today = todayKey();
+  const upcoming = payItems(today, dateKey(addDays(new Date(), 63)));
+  const past = payItems(dateKey(addDays(new Date(), -150)), dateKey(addDays(new Date(), -1))).reverse().filter((x) => x.amt.worked > 0 || state.received?.[x.key] !== undefined);
+  const next = upcoming.find((x) => x.amt.worked + x.amt.planned > 0) || upcoming[0];
+  const sameDay = next ? upcoming.filter((x) => x.period.payday === next.period.payday) : [];
+  const nextTotal = sameDay.reduce((a, x) => a + x.amt.worked, 0);
+  const nextPlanned = sameDay.reduce((a, x) => a + x.amt.planned, 0);
+
+  const card = (x, isPast) => {
+    const got = state.received?.[x.key];
+    const diff = got !== undefined ? round2(got - x.amt.worked) : null;
+    return `<article class="pay-card" style="--c:${x.stream.job.color}">
+      <div class="pc-head">
+        <span class="datebox"><b>${parseKey(x.period.payday).getDate()}</b><small>${parseKey(x.period.payday).toLocaleDateString(undefined, { month: 'short' })}</small></span>
+        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}</small></span>
+        <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
+      </div>
+      ${isPast ? `<label class="got">Actually got <input type="number" inputmode="decimal" step="0.01" placeholder="${round2(x.amt.worked)}" value="${got ?? ''}" data-change="received" data-key="${x.key}">
+        ${diff === null ? '' : Math.abs(diff) < 0.01 ? '<span class="tag ok">spot on</span>' : `<span class="tag ${diff < 0 ? 'bad' : 'ok'}">${diff > 0 ? '+' : ''}${money(diff)}</span>`}</label>` : ''}
+    </article>`;
+  };
+
+  return `<header class="page-head"><p class="eyebrow">Next payday · ${next ? whenLabel(next.period.payday) : '—'}</p>
+      <h1 class="hero-money">${countUp(nextTotal)}</h1>
+      <p class="muted">${next ? `${fmtDate(parseKey(next.period.payday), { weekday: 'long', day: 'numeric', month: 'long' })} · ${sameDay.map((x) => esc(streamLabel(x.stream))).join(' & ')}` : ''}${nextPlanned ? `<br>+ ${money(nextPlanned)} more if you work your planned shifts` : ''}</p>
+    </header>
+    <section class="block"><div class="block-head"><h2>Coming in</h2></div>
+      ${upcoming.slice(0, 8).map((x) => card(x, false)).join('')}
+    </section>
+    ${past.length ? `<section class="block"><div class="block-head"><h2>Already paid</h2></div>
+      <p class="fine">Pop in what actually landed in your bank to check you were paid right.</p>
+      ${past.slice(0, 12).map((x) => card(x, true)).join('')}
+    </section>` : ''}
+    <p class="fine">Amounts are before tax and NI, worked out from your shifts. Cash tips aren't included because you already have them.</p>
+    <div class="center-link">${state.jobs.map((j) => `<button class="link" data-action="edit-job" data-id="${j.id}" data-focus="pay">Pay settings${state.jobs.length > 1 ? ` · ${esc(j.name)}` : ''}</button>`).join('')}</div>`;
+}
 
 // ---------- STATS ----------
 function statsRange() {
@@ -267,10 +472,23 @@ function statsRange() {
     }
     default: {
       const keys = state.shifts.map((s) => s.date).sort();
-      const from = keys.length ? parseKey(keys[0]) : now;
-      return { from, to: now, label: 'All time' };
+      return { from: keys.length ? parseKey(keys[0]) : now, to: now, label: 'All time' };
     }
   }
+}
+
+function records(excludeId) {
+  const r = { drops: 0, tips: 0, total: 0, perHour: 0, lifetimeDrops: 0 };
+  for (const s of state.shifts) {
+    if (s.id === excludeId || !isWorked(s)) continue;
+    const p = shiftPay(s, jobById(s.jobId));
+    r.lifetimeDrops += p.deliveries;
+    r.drops = Math.max(r.drops, p.deliveries);
+    r.tips = Math.max(r.tips, p.tips);
+    r.total = Math.max(r.total, p.total);
+    if (p.hours >= 2) r.perHour = Math.max(r.perHour, p.total / p.hours);
+  }
+  return r;
 }
 
 function viewStats() {
@@ -280,91 +498,79 @@ function viewStats() {
   let inRange = shiftsBetween(state.shifts, fromK, toK);
   if (ui.statsJob !== 'all') inRange = inRange.filter((s) => s.jobId === ui.statsJob);
   const worked = inRange.filter((s) => isWorked(s));
-  const planned = inRange.filter((s) => !isWorked(s));
   const sum = summarize(worked, jobsMap);
-  const psum = summarize(planned, jobsMap);
   const hasDelivery = worked.some((s) => jobsMap[s.jobId]?.delivery);
+  const appLabel = tipLabel(state.jobs.find((j) => j.delivery));
 
-  // Chart buckets
   let buckets;
   if (ui.statsPeriod === 'week' || ui.statsPeriod === 'month') {
-    buckets = dayKeys(fromK, toK).map((k) => ({ key: k, label: ui.statsPeriod === 'week' ? parseKey(k).toLocaleDateString(undefined, { weekday: 'narrow' }) : String(parseKey(k).getDate()), long: fmtDate(parseKey(k)), match: (s) => s.date === k }));
+    buckets = dayKeys(fromK, toK).map((k) => ({ label: ui.statsPeriod === 'week' ? parseKey(k).toLocaleDateString(undefined, { weekday: 'narrow' }) : String(parseKey(k).getDate()), long: fmtDate(parseKey(k)), match: (s) => s.date === k }));
   } else {
     const months = [];
     for (let d = new Date(from.getFullYear(), from.getMonth(), 1); d <= to; d = addMonths(d, 1)) months.push(new Date(d));
     buckets = months.map((d) => {
       const prefix = dateKey(d).slice(0, 7);
-      return { key: prefix, label: d.toLocaleDateString(undefined, { month: 'narrow' }), long: d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }), match: (s) => s.date.startsWith(prefix) };
+      return { label: d.toLocaleDateString(undefined, { month: 'narrow' }), long: d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }), match: (s) => s.date.startsWith(prefix) };
     });
   }
   buckets.forEach((b) => (b.sum = summarize(worked.filter(b.match), jobsMap)));
   const max = Math.max(1, ...buckets.map((b) => b.sum.total));
   const showEvery = buckets.length > 16 ? Math.ceil(buckets.length / 8) : 1;
 
-  const chart = `<div class="chart" role="img" aria-label="Earnings by ${ui.statsPeriod === 'week' || ui.statsPeriod === 'month' ? 'day' : 'month'}">
-      <div class="legend"><span><i style="background:var(--series-1)"></i>Pay</span><span><i style="background:var(--series-2)"></i>Tips</span></div>
+  const chart = `<section class="chart" aria-label="Earnings chart">
+      <div class="legend"><span><i class="k-pay"></i>Pay</span><span><i class="k-tips"></i>Tips</span></div>
       <div class="bars">
         ${buckets.map((b, i) => {
           const pay = b.sum.wage + b.sum.mileagePay;
           const tip = b.sum.tips;
-          const tipText = tip ? ` + ${money(tip)} tips` : '';
-          return `<button class="bar" data-action="bar-tip" data-tip="${esc(`${b.long}: ${money(b.sum.total)} (${money(pay)} pay${tipText}, ${fmtHours(b.sum.hours)})`)}" aria-label="${esc(b.long)} ${money(b.sum.total)}">
-            <span class="stack" style="height:${(b.sum.total / max) * 100}%">
-              ${tip ? `<span class="seg tips" style="flex:${tip}"></span>` : ''}
-              ${pay ? `<span class="seg pay" style="flex:${pay}"></span>` : ''}
-            </span>
+          return `<button class="bar" data-action="bar-tip" data-tip="${esc(`${b.long}: ${money(b.sum.total)} · ${money(pay)} pay${tip ? ` + ${money(tip)} tips` : ''} · ${fmtHours(b.sum.hours)}`)}" aria-label="${esc(b.long)} ${money(b.sum.total)}">
+            <span class="stack" style="height:${(b.sum.total / max) * 100}%">${tip ? `<span class="seg tips" style="flex:${tip}"></span>` : ''}${pay ? `<span class="seg pay" style="flex:${pay}"></span>` : ''}</span>
             <span class="bl">${i % showEvery === 0 ? b.label : ''}</span>
           </button>`;
         }).join('')}
       </div>
-      <div class="bar-readout muted small" id="bar-readout">Tap a bar for details</div>
-    </div>`;
+      <p class="readout" id="bar-readout">Tap a bar for the details</p>
+    </section>`;
 
-  // Weekday averages (delivery insight)
   let weekdayTable = '';
   if (worked.length >= 3) {
-    const names = weekdayNames(state.settings.weekStart, 'short');
-    const rows = names.map((n, i) => {
+    const rows = weekdayNames(state.settings.weekStart, 'short').map((n, i) => {
       const dow = (i + state.settings.weekStart) % 7;
-      const ss = summarize(worked.filter((s) => parseKey(s.date).getDay() === dow), jobsMap);
-      return { n, ss };
+      return { n, ss: summarize(worked.filter((s) => parseKey(s.date).getDay() === dow), jobsMap) };
     }).filter((r) => r.ss.shifts);
-    weekdayTable = `<section class="card"><div class="card-head"><h3>By day of week</h3></div>
-      <table class="tbl"><thead><tr><th></th><th>Shifts</th><th>Avg/shift</th><th>Per hour</th>${hasDelivery ? '<th>Tips/drop</th>' : ''}</tr></thead>
-      <tbody>${rows.map(({ n, ss }) => `<tr><td>${n}</td><td>${ss.shifts}</td><td>${money(ss.total / ss.shifts)}</td><td>${money(ss.perHour)}</td>${hasDelivery ? `<td>${ss.deliveries ? money(ss.perDelivery) : '–'}</td>` : ''}</tr>`).join('')}</tbody></table></section>`;
+    const best = rows.reduce((a, r) => (r.ss.perHour > (a?.ss.perHour || 0) ? r : a), null);
+    weekdayTable = `<section class="block"><div class="block-head"><h2>Best nights</h2></div>
+      ${best ? `<p class="callout">${icon('trophy')} <span><b>${best.n}</b> pays best: ${money(best.ss.perHour)}/hr all in</span></p>` : ''}
+      <table class="tbl"><thead><tr><th></th><th>Shifts</th><th>Avg</th><th>Per hr</th>${hasDelivery ? '<th>Tip/drop</th>' : ''}</tr></thead>
+      <tbody>${rows.map(({ n, ss }) => `<tr class="${ss === best?.ss ? 'best' : ''}"><td>${n}</td><td>${ss.shifts}</td><td>${moneyRound(ss.total / ss.shifts)}</td><td>${ss.perHour ? money(ss.perHour) : '–'}</td>${hasDelivery ? `<td>${ss.deliveries ? money(ss.perDelivery) : '–'}</td>` : ''}</tr>`).join('')}</tbody></table></section>`;
   }
 
   const periods = [['week', 'Week'], ['month', 'Month'], ['year', 'Year'], ['all', 'All']];
   return `<div class="seg-ctl">${periods.map(([k, l]) => `<button class="${ui.statsPeriod === k ? 'on' : ''}" data-action="stats-period" data-p="${k}">${l}</button>`).join('')}</div>
-    <div class="cal-head">
-      ${ui.statsPeriod !== 'all' ? '<button class="icon-btn" data-action="stats-move" data-n="-1" aria-label="Previous">‹</button>' : '<span></span>'}
-      <span class="cal-title">${label}</span>
-      ${ui.statsPeriod !== 'all' ? `<button class="icon-btn" data-action="stats-move" data-n="1" aria-label="Next">›</button>` : '<span></span>'}
-    </div>
+    <header class="page-head row-head">
+      ${ui.statsPeriod !== 'all' ? '<button class="nav-btn" data-action="stats-move" data-n="-1" aria-label="Previous">‹</button>' : '<span></span>'}
+      <div class="center"><p class="eyebrow">${label}</p><h1 class="hero-money">${countUp(sum.total)}</h1></div>
+      ${ui.statsPeriod !== 'all' ? '<button class="nav-btn" data-action="stats-move" data-n="1" aria-label="Next">›</button>' : '<span></span>'}
+    </header>
     ${state.jobs.length > 1 ? `<select class="job-filter" data-change="stats-job"><option value="all">All jobs</option>${state.jobs.map((j) => `<option value="${j.id}" ${ui.statsJob === j.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>` : ''}
-    <section class="card hero">
-      <div class="hero-num">${money(sum.total)}</div>
-      <div class="muted">earned over ${fmtHours(sum.hours)} · ${sum.shifts} shift${sum.shifts === 1 ? '' : 's'}</div>
-      <div class="stat-grid">
-        <div><b>${money(sum.perHour)}</b><span>per hour (all in)</span></div>
-        <div><b>${money(sum.wage)}</b><span>wages</span></div>
-        ${hasDelivery ? `<div><b>${money(sum.mileagePay)}</b><span>mileage pay</span></div><div><b>${money(sum.tips)}</b><span>tips</span></div>` : ''}
-      </div>
-      ${psum.shifts ? `<p class="muted small">Plus ${psum.shifts} planned shift${psum.shifts === 1 ? '' : 's'}: ${fmtHours(psum.hours)}, ~${money(psum.total)} before tips.</p>` : ''}
-    </section>
+    <div class="facts">
+      <div><b>${sum.perHour ? money(sum.perHour) : '–'}</b><small>per hour, all in</small></div>
+      <div><b>${fmtHours(sum.hours)}</b><small>${plural(sum.shifts, 'shift')}</small></div>
+      <div><b>${money(sum.wage)}</b><small>wages</small></div>
+      ${hasDelivery ? `<div><b>${money(sum.mileagePay)}</b><small>mileage pay</small></div>` : ''}
+    </div>
     ${chart}
-    ${hasDelivery ? `<section class="card"><div class="card-head"><h3>Delivery</h3></div>
-      <div class="stat-grid">
-        <div><b>${sum.deliveries}</b><span>deliveries</span></div>
-        <div><b>${sum.deliveriesPerHour.toFixed(1)}</b><span>per hour</span></div>
-        <div><b>${money(sum.perDelivery)}</b><span>avg tip / drop</span></div>
-        <div><b>${money(sum.cashTips)} / ${money(sum.cardTips)}</b><span>cash / card tips</span></div>
-        <div><b>${round2(sum.miles)} ${unit()}</b><span>driven</span></div>
-        <div><b>${money(sum.net)}</b><span>after fuel (~${money(sum.fuelCost)})</span></div>
+    ${hasDelivery ? `<section class="block"><div class="block-head"><h2>On the road</h2></div>
+      <div class="facts">
+        <div><b>${sum.deliveries}</b><small>drops</small></div>
+        <div><b>${sum.deliveriesPerHour ? sum.deliveriesPerHour.toFixed(1) : '–'}</b><small>drops an hour</small></div>
+        <div><b>${money(sum.tips)}</b><small>tips · ${money(sum.perDelivery)} a drop</small></div>
+        <div><b>${money(sum.cashTips)} / ${money(sum.cardTips)}</b><small>cash / ${esc(appLabel)}</small></div>
+        ${sum.miles ? `<div><b>${round2(sum.miles)} ${unit()}</b><small>driven</small></div><div><b>${money(sum.net)}</b><small>after ~${money(sum.fuelCost)} fuel</small></div>` : ''}
       </div></section>` : ''}
     ${weekdayTable}
-    <section class="card"><div class="card-head"><h3>Shifts</h3><button class="link" data-action="export-csv">Export CSV</button></div>
-      ${inRange.length ? [...inRange].sort((a, b) => shiftTimes(b).start - shiftTimes(a).start).map((s) => shiftRow(s)).join('') : '<p class="muted">No shifts in this period.</p>'}
+    <section class="block"><div class="block-head"><h2>Shifts</h2><button class="link" data-action="export-csv">Export CSV</button></div>
+      ${inRange.length ? [...inRange].sort((a, b) => shiftTimes(b).start - shiftTimes(a).start).map((s) => shiftRow(s)).join('') : '<p class="empty">No shifts in this period.</p>'}
     </section>`;
 }
 
@@ -373,41 +579,51 @@ function viewSettings() {
   const st = state.settings;
   const currencies = ['GBP', 'USD', 'EUR', 'AUD', 'NZD', 'CAD', 'INR', 'ZAR'];
   if (!currencies.includes(st.currency)) currencies.unshift(st.currency);
-  return `<section class="card"><div class="card-head"><h3>Jobs</h3><button class="link" data-action="new-job">+ Add</button></div>
-      ${state.jobs.map((j) => `<button class="shift-row" data-action="edit-job" data-id="${j.id}"><span class="swatch" style="background:${j.color}"></span><span class="grow"><span class="title">${esc(j.name)}</span><span class="sub">${money(j.rate)}/h${j.delivery ? ` · ${money(j.perDelivery)}/drop${num(j.perMile) ? ` · ${money(j.perMile)}/${unit()}` : ''}` : ''}</span></span><span class="right">›</span></button>`).join('') || '<p class="muted">No jobs yet.</p>'}
+  const r = records();
+  return `<header class="page-head"><p class="eyebrow">Settings</p><h1>${esc(st.name?.trim() || 'You')}</h1>
+      ${r.lifetimeDrops ? `<p class="muted">${r.lifetimeDrops.toLocaleString()} deliveries logged · best night ${money(r.total)}</p>` : ''}</header>
+    <section class="block"><div class="block-head"><h2>Jobs</h2><button class="link" data-action="new-job">Add job</button></div>
+      ${state.jobs.map((j) => {
+        const rt = ratesOn(j, todayKey());
+        return `<button class="row" data-action="edit-job" data-id="${j.id}" style="--c:${j.color}"><span class="tick"></span><span class="grow"><span class="title">${esc(j.name)}</span><span class="sub">${money(rt.rate)}/hr${j.delivery ? ` · ${money(rt.perDelivery)} a drop` : ''}${payStreams(j).length ? ' · paydays set' : ''}</span></span><span class="chev">›</span></button>`;
+      }).join('') || '<p class="empty">No jobs yet.</p>'}
     </section>
-    <section class="card"><div class="card-head"><h3>Shift types</h3><button class="link" data-action="new-template">+ Add</button></div>
-      <p class="muted small">Reusable shifts (e.g. "Close 17:00–23:00") for one-tap scheduling in the Calendar.</p>
-      ${state.templates.map((t) => `<button class="shift-row" data-action="edit-template" data-id="${t.id}"><span class="swatch" style="background:${t.color || jobById(t.jobId)?.color}"></span><span class="grow"><span class="title">${esc(t.name)} <span class="badge">${esc(t.short || '')}</span></span><span class="sub">${t.start}–${t.end}${num(t.breakMins) ? ` · ${t.breakMins}m break` : ''} · ${esc(jobById(t.jobId)?.name || '')}</span></span><span class="right">›</span></button>`).join('')}
+    <section class="block"><div class="block-head"><h2>Shift types</h2><button class="link" data-action="new-template">Add</button></div>
+      ${state.templates.map((t) => `<button class="row" data-action="edit-template" data-id="${t.id}" style="--c:${t.color || jobById(t.jobId)?.color}"><span class="type-ic">${SHIFT_ICONS[t.icon] ? iconSvg(t.icon) : esc((t.short || t.name).slice(0, 2))}</span><span class="grow"><span class="title">${esc(t.name)}</span><span class="sub">${t.allDay ? 'All day' : `${t.start}–${t.end}${num(t.breakMins) ? ` · ${t.breakMins}m break` : ''}`}${t.off ? ' · not paid work' : ''}${t.reminder && t.reminder !== 'none' ? ' · reminder' : ''}</span></span><span class="chev">›</span></button>`).join('') || '<p class="empty">Reusable shifts like "Close 17:00–23:00". Drop them onto the calendar in one tap.</p>'}
     </section>
-    <section class="card"><div class="card-head"><h3>Preferences</h3></div>
-      <label class="field"><span>Currency</span><select data-change="setting" data-key="currency">${currencies.map((c) => `<option ${c === st.currency ? 'selected' : ''}>${c}</option>`).join('')}</select></label>
-      <label class="field"><span>Distance</span><select data-change="setting" data-key="distanceUnit"><option value="mi" ${st.distanceUnit === 'mi' ? 'selected' : ''}>Miles</option><option value="km" ${st.distanceUnit === 'km' ? 'selected' : ''}>Kilometres</option></select></label>
-      <label class="field"><span>Week starts</span><select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select></label>
+    <section class="block"><div class="block-head"><h2>You</h2></div>
+      ${field('Name', `<input data-change="setting" data-key="name" value="${esc(st.name || '')}" placeholder="Your name">`)}
+      ${field('Weekly target (optional)', `<input data-change="setting" data-key="weeklyGoal" type="number" inputmode="decimal" value="${esc(st.weeklyGoal ?? '')}" placeholder="e.g. 300">`)}
+      <div class="two">
+        ${field('Currency', `<select data-change="setting" data-key="currency">${currencies.map((c) => `<option ${c === st.currency ? 'selected' : ''}>${c}</option>`).join('')}</select>`)}
+        ${field('Distance', `<select data-change="setting" data-key="distanceUnit"><option value="mi" ${st.distanceUnit === 'mi' ? 'selected' : ''}>Miles</option><option value="km" ${st.distanceUnit === 'km' ? 'selected' : ''}>Kilometres</option></select>`)}
+      </div>
+      ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
     </section>
-    <section class="card"><div class="card-head"><h3>Your data</h3></div>
-      <p class="muted small">Data lives only on this device, in this browser. Export a backup now and then – especially before changing phone, browser or the app's web address.</p>
-      <button class="btn block" data-action="export-backup">Export backup (.json)</button>
-      <button class="btn block" data-action="import">Restore backup…</button>
-      <button class="btn block" data-action="export-ics">Export shifts to calendar (.ics)</button>
+    <section class="block"><div class="block-head"><h2>Your data</h2></div>
+      <p class="fine">Everything lives on this phone only. Save a backup every so often, and always before changing phone or moving the app.</p>
+      <button class="btn block" data-action="export-backup">Save a backup</button>
+      <button class="btn block" data-action="import">Restore a backup</button>
+      <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
-      <button class="btn danger ghost block" data-action="reset">Erase everything</button>
-    </section>
-    <p class="muted small center">WorkMate · ${state.shifts.length} shifts stored</p>`;
+      <button class="btn danger-ghost block" data-action="reset">Erase everything</button>
+    </section>`;
 }
 
 // ---------- sheets / forms ----------
 function openSheet(html) {
   $sheetBody.innerHTML = html;
   $sheet.hidden = false;
+  $sheet.querySelector('.sheet').scrollTop = 0;
   requestAnimationFrame(() => $sheet.classList.add('open'));
 }
 function closeSheet() {
   $sheet.classList.remove('open');
   setTimeout(() => {
+    if ($sheet.classList.contains('open')) return;
     $sheet.hidden = true;
     $sheetBody.innerHTML = '';
-  }, 200);
+  }, 220);
 }
 
 let toastTimer;
@@ -416,115 +632,317 @@ function toast(msg, action) {
   $toast.classList.add('show');
   toast.act = action?.fn;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $toast.classList.remove('show'), action ? 6000 : 3000);
+  toastTimer = setTimeout(() => $toast.classList.remove('show'), action ? 5000 : 2600);
 }
 
 const field = (label, input, extra = '') => `<label class="field ${extra}"><span>${label}</span>${input}</label>`;
 const moneyInput = (name, value, placeholder = '0.00') => `<input name="${name}" type="number" inputmode="decimal" step="0.01" min="0" value="${esc(value ?? '')}" placeholder="${placeholder}">`;
-const colorPicker = (current) => `<div class="colors">${COLORS.map((c) => `<label><input type="radio" name="color" value="${c}" ${c === current ? 'checked' : ''}><span style="background:${c}"></span></label>`).join('')}</div>`;
+const colorPicker = (current, allowNone = false) => `<div class="colors">${allowNone ? `<label><input type="radio" name="color" value="" ${!current ? 'checked' : ''}><span class="none"></span></label>` : ''}${COLORS.map((c) => `<label><input type="radio" name="color" value="${c}" ${c === current ? 'checked' : ''}><span style="background:${c}"></span></label>`).join('')}</div>`;
+const wdOptions = (sel) => weekdayNames(0, 'long').map((n, i) => `<option value="${i}" ${Number(sel) === i ? 'selected' : ''}>${n}</option>`).join('');
 
-function jobForm(job, preset) {
-  const j = job || { name: preset === 'delivery' ? 'Delivery driver' : '', color: COLORS[state.jobs.length % COLORS.length], rate: '', delivery: preset === 'delivery', perDelivery: '', perMile: '', costPerMile: '' };
-  openSheet(`<h2>${job ? 'Edit job' : 'New job'}</h2>
+function scheduleEditor(p, sch) {
+  const x = { ...defaultSchedule(), ...(sch || {}) };
+  return `<div class="sched" data-sched="${p}">
+    ${field('How often', `<select name="${p}_type">${SCHEDULE_TYPES.map(([v, l]) => `<option value="${v}" ${x.type === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+    <div class="two" data-show="weekly">
+      ${field('Every', `<select name="${p}_every">${[1, 2, 4].map((n) => `<option value="${n}" ${Number(x.every) === n ? 'selected' : ''}>${n === 1 ? 'week' : `${n} weeks`}</option>`).join('')}</select>`)}
+      ${field('A payday you know', `<input type="date" name="${p}_anchor" value="${x.anchor || ''}">`)}
+    </div>
+    <div class="two" data-show="monthlyDate">
+      ${field('Day of the month', `<input type="number" name="${p}_day" min="1" max="31" value="${x.day}">`)}
+      <label class="toggle"><input type="checkbox" name="${p}_weekendAdjust" ${x.weekendAdjust ? 'checked' : ''}> Weekend → Friday before</label>
+    </div>
+    <div data-show="lastWeekday">${field('Which day', `<select name="${p}_weekday">${wdOptions(x.weekday)}</select>`)}</div>
+    <div data-show="monthly">${field('Pays for', `<select name="${p}_monthPeriod"><option value="payday" ${x.monthPeriod === 'payday' ? 'selected' : ''}>Work up to payday</option><option value="month" ${x.monthPeriod === 'month' ? 'selected' : ''}>That calendar month</option><option value="prevMonth" ${x.monthPeriod === 'prevMonth' ? 'selected' : ''}>The month before</option></select>`)}</div>
+    <div data-show="lag">${field('Pay period ends how many days before payday?', `<input type="number" name="${p}_lag" min="0" max="60" value="${num(x.lag)}">`)}</div>
+    <p class="preview" data-preview></p>
+  </div>`;
+}
+
+function readSchedule(fd, p) {
+  const type = fd.get(`${p}_type`);
+  return {
+    type,
+    every: num(fd.get(`${p}_every`), 1),
+    anchor: fd.get(`${p}_anchor`) || '',
+    day: num(fd.get(`${p}_day`), 28),
+    weekendAdjust: fd.get(`${p}_weekendAdjust`) === 'on',
+    weekday: num(fd.get(`${p}_weekday`), 5),
+    monthPeriod: fd.get(`${p}_monthPeriod`) || 'payday',
+    lag: num(fd.get(`${p}_lag`)),
+  };
+}
+
+function refreshSchedules(form) {
+  if (!form) return;
+  const fd = new FormData(form);
+  form.querySelectorAll('[data-sched]').forEach((box) => {
+    const p = box.dataset.sched;
+    const sch = readSchedule(fd, p);
+    const monthly = sch.type !== 'weekly';
+    box.querySelectorAll('[data-show]').forEach((el) => {
+      const s = el.dataset.show;
+      el.hidden = !(s === sch.type || (s === 'monthly' && monthly) || (s === 'lag' && (!monthly || sch.monthPeriod === 'payday')));
+    });
+    const pv = box.querySelector('[data-preview]');
+    if (sch.type === 'weekly' && !sch.anchor) {
+      pv.innerHTML = 'Pick the date of any payday you know, past or future.';
+      return;
+    }
+    const next = periodsBetween(sch, parseKey(todayKey()), addDays(new Date(), 400))[0];
+    pv.innerHTML = next ? `Next payday <b>${fmtDate(parseKey(next.payday))}</b>, for work <b>${fmtDate(parseKey(next.start), { weekday: 'short', day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(next.end), { weekday: 'short', day: 'numeric', month: 'short' })}</b>` : '';
+  });
+  form.querySelectorAll('[data-mode-for]').forEach((el) => {
+    el.hidden = form.elements[el.dataset.modeFor]?.value !== 'own';
+  });
+  const del = form.elements.delivery?.checked;
+  form.querySelectorAll('[data-delivery-only]').forEach((el) => (el.hidden = !del));
+}
+
+const rcRow = (c = {}) => `<div class="rc-row">
+  ${field('From', `<input type="date" name="rc_from" value="${c.from || ''}">`)}
+  ${field('Hourly', `<input type="number" inputmode="decimal" step="0.01" name="rc_rate" value="${c.rate ?? ''}" placeholder="same">`)}
+  ${field('Per drop', `<input type="number" inputmode="decimal" step="0.01" name="rc_perDelivery" value="${c.perDelivery ?? ''}" placeholder="same">`)}
+  ${field('Note', `<input name="rc_note" value="${esc(c.note || '')}" placeholder="e.g. Rhyl reopens">`, 'wide')}
+  <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
+</div>`;
+
+function jobForm(job, preset, focus) {
+  const j = job || { name: preset === 'delivery' ? 'Delivery driver' : '', color: COLORS[state.jobs.length % COLORS.length], rate: '', delivery: preset === 'delivery', perDelivery: '', perMile: '', costPerMile: '', appTipLabel: preset === 'delivery' ? 'TipJar' : '' };
+  const pay = j.pay || {};
+  const mode = (v) => (v && typeof v === 'object' ? 'own' : v || 'none');
+  openSheet(`<p class="eyebrow">${job ? 'Edit job' : 'New job'}</p><h2>${esc(j.name || 'Your job')}</h2>
     <form data-form="job" data-id="${job?.id || ''}">
-      ${field('Name', `<input name="name" required value="${esc(j.name)}" placeholder="e.g. Delivery driver">`)}
-      ${field('Hourly rate', moneyInput('rate', j.rate))}
-      ${field('Colour', colorPicker(j.color))}
-      <label class="toggle"><input type="checkbox" name="delivery" ${j.delivery ? 'checked' : ''} data-change="toggle-section" data-target="#job-del"> Delivery driving (track deliveries, tips, mileage)</label>
-      <div id="job-del" ${j.delivery ? '' : 'hidden'}>
-        ${field('Paid per delivery', moneyInput('perDelivery', j.perDelivery), 'half')}
-        ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile), 'half')}
-        ${field(`Your fuel/running cost per ${unit()} (optional, for "after fuel" figures)`, moneyInput('costPerMile', j.costPerMile))}
+      ${field('Job name', `<input name="name" required value="${esc(j.name)}" placeholder="e.g. Delivery driver">`)}
+      <div class="two">
+        ${field('Hourly rate', moneyInput('rate', j.rate))}
+        ${field('Colour', colorPicker(j.color))}
+      </div>
+      <label class="toggle"><input type="checkbox" name="delivery" ${j.delivery ? 'checked' : ''}> I deliver in this job (track drops, tips & mileage)</label>
+      <div data-delivery-only>
+        <div class="two">
+          ${field('Paid per drop', moneyInput('perDelivery', j.perDelivery))}
+          ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile))}
+        </div>
+        <div class="two">
+          ${field('App tips are called', `<input name="appTipLabel" value="${esc(j.appTipLabel || '')}" placeholder="e.g. TipJar">`)}
+          ${field(`Fuel cost per ${unit()}`, moneyInput('costPerMile', j.costPerMile, 'optional'))}
+        </div>
+      </div>
+
+      <h3 class="form-sec">Rate changes</h3>
+      <p class="fine">Pay going up or down on a date? Add it here. Shifts before the date keep the old rate.</p>
+      <div id="rc-list">${(j.rateChanges || []).map(rcRow).join('')}</div>
+      <button type="button" class="btn ghost block" data-action="rc-add">+ Add a rate change</button>
+
+      <h3 class="form-sec" id="pay-sec">Paydays</h3>
+      ${field('Wages', `<select name="w_mode"><option value="none" ${pay.wage ? '' : 'selected'}>Don't track paydays</option><option value="own" ${pay.wage ? 'selected' : ''}>Track wage paydays</option></select>`)}
+      <div data-mode-for="w_mode">${scheduleEditor('w', pay.wage || (preset === 'delivery' ? { ...defaultSchedule(), every: 4 } : null))}</div>
+      <div data-delivery-only>
+        ${field('Mileage pay (per-drop money)', `<select name="m_mode"><option value="wage" ${mode(pay.mileage) === 'wage' ? 'selected' : ''}>Paid with wages</option><option value="own" ${mode(pay.mileage) === 'own' ? 'selected' : ''}>Paid on its own schedule</option></select>`)}
+        <div data-mode-for="m_mode">${scheduleEditor('m', typeof pay.mileage === 'object' ? pay.mileage : { ...defaultSchedule(), every: 1, lag: 2 })}</div>
+        ${field('App tips', `<select name="t_mode"><option value="none" ${mode(pay.tips) === 'none' ? 'selected' : ''}>Paid out by the app / don't track</option><option value="wage" ${mode(pay.tips) === 'wage' ? 'selected' : ''}>Paid with wages</option><option value="mileage" ${mode(pay.tips) === 'mileage' ? 'selected' : ''}>Paid with mileage</option><option value="own" ${mode(pay.tips) === 'own' ? 'selected' : ''}>Own schedule</option></select>`)}
+        <div data-mode-for="t_mode">${scheduleEditor('t', typeof pay.tips === 'object' ? pay.tips : { ...defaultSchedule(), every: 1 })}</div>
       </div>
       <button class="btn primary block" type="submit">Save</button>
-      ${job ? `<button class="btn danger ghost block" type="button" data-action="delete-job" data-id="${job.id}">Delete job</button>` : ''}
+      ${job ? `<button class="btn danger-ghost block" type="button" data-action="delete-job" data-id="${job.id}">Delete job</button>` : ''}
     </form>`);
+  const form = $sheetBody.querySelector('form');
+  if (!job) form.w_mode.value = 'own';
+  if (!job && preset === 'delivery') form.m_mode.value = 'own';
+  refreshSchedules(form);
+  if (focus === 'pay') setTimeout(() => document.getElementById('pay-sec')?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth' }), 260);
 }
 
-function templateForm(t) {
+const REMINDERS = [['none', 'No reminder'], ['0', 'When it starts'], ['15', '15 minutes before'], ['30', '30 minutes before'], ['60', '1 hour before'], ['120', '2 hours before'], ['1440', 'The day before']];
+const reminderOptions = (sel) => REMINDERS.map(([v, l]) => `<option value="${v}" ${String(sel) === v ? 'selected' : ''}>${l}</option>`).join('');
+const TYPE_PRESETS = [
+  { name: 'Close', icon: 'moon', start: '17:00', end: '23:00', color: '#e5484d' },
+  { name: 'Lunch', icon: 'sun', start: '11:00', end: '15:00', color: '#12a594' },
+  { name: 'Double', icon: 'pizza', start: '11:00', end: '23:00', color: '#f76b15' },
+  { name: 'Annual leave', icon: 'palm', allDay: true, off: true, color: '#46a758', reminder: 'none' },
+  { name: 'Sick', icon: 'plus', allDay: true, off: true, color: '#8d8d8d', reminder: 'none' },
+  { name: 'Appointment', icon: 'clock', start: '10:00', end: '11:00', off: true, color: '#0090ff', reminder: '60' },
+];
+
+function templateForm(t, preset) {
   if (!state.jobs.length) return toast('Add a job first.');
-  const x = t || { name: '', short: '', jobId: state.jobs[0].id, start: '17:00', end: '23:00', breakMins: 0, color: '' };
-  openSheet(`<h2>${t ? 'Edit shift type' : 'New shift type'}</h2>
-    <form data-form="template" data-id="${t?.id || ''}">
-      ${field('Name', `<input name="name" required value="${esc(x.name)}" placeholder="e.g. Close, Lunch, Double">`)}
-      ${field('Short label (calendar)', `<input name="short" maxlength="4" value="${esc(x.short)}" placeholder="e.g. C">`, 'half')}
-      ${field('Job', `<select name="jobId">${state.jobs.map((j) => `<option value="${j.id}" ${j.id === x.jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`, 'half')}
-      ${field('Start', `<input name="start" type="time" required value="${x.start}">`, 'third')}
-      ${field('End', `<input name="end" type="time" required value="${x.end}">`, 'third')}
-      ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`, 'third')}
-      ${field('Colour (blank = job colour)', colorPicker(x.color))}
+  const x = { name: '', short: '', jobId: state.jobs[0].id, start: '17:00', end: '23:00', breakMins: 0, color: COLORS[(state.templates.length * 5) % COLORS.length], icon: 'none', allDay: false, off: false, reminder: '60', ...(t || preset || {}) };
+  openSheet(`<p class="eyebrow">${t ? 'Edit shift type' : 'New shift type'}</p><h2>${esc(x.name || 'Shift type')}</h2>
+    ${t ? '' : `<p class="fine">Start from one of these, or make your own below.</p><div class="chip-wrap">${TYPE_PRESETS.map((p, i) => `<button type="button" class="chip" style="--c:${p.color}" data-action="type-preset" data-i="${i}">${iconSvg(p.icon)}${esc(p.name)}</button>`).join('')}</div>`}
+    <form data-form="template" data-id="${t?.id || ''}" style="--c:${x.color}">
+      <div class="type-preview"><span class="pill big" id="tp-pill">${iconSvg(x.icon)}<span>${esc(x.short || x.name || 'Preview')}</span></span></div>
+      <div class="two">
+        ${field('Name', `<input name="name" required value="${esc(x.name)}" placeholder="e.g. Close, Annual leave">`)}
+        ${field('Short label', `<input name="short" maxlength="6" value="${esc(x.short)}" placeholder="blank = start time">`)}
+      </div>
+      ${field('Icon', `<div class="icon-pick">${Object.keys(SHIFT_ICONS).map((k) => `<label><input type="radio" name="icon" value="${k}" ${x.icon === k ? 'checked' : ''}><span>${k === 'none' ? 'Aa' : iconSvg(k)}</span></label>`).join('')}</div>`)}
+      ${field('Colour', colorPicker(x.color))}
+      ${state.jobs.length > 1 ? field('Job', `<select name="jobId">${state.jobs.map((j) => `<option value="${j.id}" ${j.id === x.jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`) : `<input type="hidden" name="jobId" value="${x.jobId}">`}
+      <label class="toggle"><input type="checkbox" name="allDay" ${x.allDay ? 'checked' : ''}> All day</label>
+      <div class="three" data-times ${x.allDay ? 'hidden' : ''}>
+        ${field('Start', `<input name="start" type="time" value="${x.start || '09:00'}">`)}
+        ${field('End', `<input name="end" type="time" value="${x.end || '17:00'}">`)}
+        ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
+      </div>
+      <label class="toggle"><input type="checkbox" name="paid" ${x.off ? '' : 'checked'}> Counts as paid work (turn off for leave, sick days, appointments)</label>
+      ${field('Reminder (in your phone calendar)', `<select name="reminder">${reminderOptions(x.reminder ?? '60')}</select>`)}
       <button class="btn primary block" type="submit">Save</button>
-      ${t ? `<button class="btn danger ghost block" type="button" data-action="delete-template" data-id="${t.id}">Delete shift type</button>` : ''}
+      ${t ? `<button class="btn danger-ghost block" type="button" data-action="delete-template" data-id="${t.id}">Delete shift type</button>` : ''}
     </form>`);
 }
 
-function shiftForm(s, date) {
+function refreshTypePreview(form) {
+  const color = form.elements.color?.value || COLORS[0];
+  form.style.setProperty('--c', color);
+  form.querySelector('[data-times]').hidden = form.elements.allDay.checked;
+  const icon = form.elements.icon?.value;
+  const label = form.elements.short.value || (form.elements.allDay.checked ? form.elements.name.value : form.elements.start.value) || 'Preview';
+  document.getElementById('tp-pill').innerHTML = `${iconSvg(icon)}<span>${esc(label)}</span>`;
+}
+
+function shiftForm(s, date, quick = false) {
   if (!state.jobs.length) return toast('Add a job first.');
   const isNew = !s;
   const live = s && s.actualStart && !s.actualEnd;
   const x = s || { jobId: state.jobs[0].id, date: date || todayKey(), start: '17:00', end: '23:00', breakMins: 0, notes: '' };
   const times = s ? shiftTimes(s) : null;
-  const startV = s ? hhmm(times.start) : x.start;
-  const endV = s && !live ? hhmm(times.end) : x.end;
   const d = x.delivery || {};
   const job = jobById(x.jobId);
-  openSheet(`<h2>${isNew ? 'New shift' : live ? 'Live shift' : 'Edit shift'}</h2>
-    <form data-form="shift" data-id="${s?.id || ''}">
-      ${field('Job', `<select name="jobId" data-change="shift-job">${state.jobs.map((j) => `<option value="${j.id}" ${j.id === x.jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`, 'half')}
-      ${field('Shift type', `<select name="templateId" data-change="shift-tpl"><option value="">Custom</option>${state.templates.map((t) => `<option value="${t.id}" ${t.id === x.templateId ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`, 'half')}
-      ${field('Date', `<input name="date" type="date" required value="${x.date}">`)}
-      ${field('Start', `<input name="start" type="time" required value="${startV}">`, 'third')}
-      ${field('End', live ? '<input disabled value="running">' : `<input name="end" type="time" required value="${endV}">`, 'third')}
-      ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`, 'third')}
-      ${field(`Hourly rate (blank = job rate${job ? ` ${money(job.rate)}` : ''})`, moneyInput('rate', x.rate, ''))}
-      <div id="shift-del" ${job?.delivery ? '' : 'hidden'}>
-        <h4>Delivery</h4>
-        ${field('Deliveries', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count) || ''}" placeholder="0">`, 'third')}
-        ${field('Cash tips', moneyInput('cashTips', d.cashTips || ''), 'third')}
-        ${field('Card tips', moneyInput('cardTips', d.cardTips || ''), 'third')}
-        ${field('Odometer start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`, 'third')}
-        ${field('Odometer end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`, 'third')}
-        ${field(`or ${unit()} driven`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`, 'third')}
+  const deliveryFields = `<div id="shift-del" ${job?.delivery ? '' : 'hidden'}>
+      <div class="three">
+        ${field('Drops', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count) || ''}" placeholder="0" ${quick ? 'autofocus' : ''}>`)}
+        ${field('Cash tips', moneyInput('cashTips', d.cashTips || ''))}
+        ${field(esc(tipLabel(job)), moneyInput('cardTips', d.cardTips || ''))}
       </div>
-      ${field('Other tips / bonus', moneyInput('otherTips', x.otherTips || ''))}
+      <div class="three">
+        ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
+        ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`)}
+        ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
+      </div>
+    </div>`;
+  openSheet(`<p class="eyebrow">${quick ? 'Fill in the numbers' : isNew ? 'New shift' : live ? 'Live shift' : 'Edit shift'}</p>
+    <h2>${fmtDate(parseKey(x.date), { weekday: 'long', day: 'numeric', month: 'short' })}</h2>
+    <form data-form="shift" data-id="${s?.id || ''}">
+      ${quick ? deliveryFields : ''}
+      <div class="${quick ? 'collapse' : ''}">
+      ${state.jobs.length > 1 || state.templates.length ? `<div class="two">
+        ${state.jobs.length > 1 ? field('Job', `<select name="jobId" data-change="shift-job">${state.jobs.map((j) => `<option value="${j.id}" ${j.id === x.jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`) : ''}
+        ${field('Shift type', `<select name="templateId" data-change="shift-tpl"><option value="">Custom</option>${state.templates.map((t) => `<option value="${t.id}" ${t.id === x.templateId ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}</select>`)}
+      </div>` : ''}
+      ${state.jobs.length > 1 ? '' : `<input type="hidden" name="jobId" value="${x.jobId}">`}
+      ${state.templates.length ? '' : '<input type="hidden" name="templateId" value="">'}
+      ${field('Date', `<input name="date" type="date" required value="${x.date}">`)}
+      <div class="three" data-shift-times ${x.allDay ? 'hidden' : ''}>
+        ${field('Start', `<input name="start" type="time" required value="${s ? hhmm(times.start) : x.start}">`)}
+        ${field('End', live ? '<input disabled value="running">' : `<input name="end" type="time" required value="${s && !live ? hhmm(times.end) : x.end}">`)}
+        ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
+      </div>
+      ${quick ? '' : deliveryFields}
+      <div class="two">
+        ${field(`Hourly rate (blank = ${money(ratesOn(job, x.date).rate)})`, moneyInput('rate', x.rate, ''))}
+        ${field('Other tips / bonus', moneyInput('otherTips', x.otherTips || ''))}
+      </div>
       ${field('Notes', `<textarea name="notes" rows="2">${esc(x.notes || '')}</textarea>`)}
       ${isNew ? field('Repeat weekly', `<select name="repeat">${[0, 1, 2, 3, 4, 6, 8, 12, 26].map((n) => `<option value="${n}">${n ? `for ${n} more week${n > 1 ? 's' : ''}` : "Don't repeat"}</option>`).join('')}</select>`) : ''}
+      </div>
+      ${quick ? '<button type="button" class="link" data-action="expand-form">Change times or notes</button>' : ''}
       <button class="btn primary block" type="submit">Save</button>
-      ${s ? `<button class="btn ghost block" type="button" data-action="duplicate-shift" data-id="${s.id}">Duplicate to another day</button>` : ''}
-      ${s && !live ? `<button class="btn danger ghost block" type="button" data-action="delete-shift" data-id="${s.id}">Delete shift</button>` : ''}
+      ${quick ? `<button class="btn ghost block" type="button" data-action="skip-details" data-id="${s.id}">I didn't work this one</button>` : ''}
+      ${s && !live && !quick ? `<button class="btn ghost block" type="button" data-action="duplicate-shift" data-id="${s.id}">Copy to another day</button>
+        <button class="btn danger-ghost block" type="button" data-action="delete-shift" data-id="${s.id}">Delete shift</button>` : ''}
     </form>`);
+  if (quick) setTimeout(() => $sheetBody.querySelector('[name=count]')?.focus(), 260);
 }
 
 function tipForm(dropId) {
-  openSheet(`<h2>Add tip</h2>
+  const job = jobById(liveShift()?.jobId);
+  openSheet(`<p class="eyebrow">Nice one</p><h2>Add a tip</h2>
     <form data-form="tip" data-drop="${dropId || ''}">
-      <div class="seg-ctl radio"><label><input type="radio" name="tipType" value="cash" checked><span>Cash</span></label><label><input type="radio" name="tipType" value="card"><span>Card / app</span></label></div>
-      <div class="chip-wrap quick">${[1, 2, 3, 5, 10].map((v) => `<button type="button" class="chip" data-action="tip-quick" data-v="${v}">${money(v)}</button>`).join('')}</div>
-      ${field('Amount', `<input name="amount" type="number" inputmode="decimal" step="0.01" min="0" required autofocus>`)}
+      <div class="seg-ctl radio"><label><input type="radio" name="tipType" value="cash" checked><span>Cash</span></label><label><input type="radio" name="tipType" value="card"><span>${esc(tipLabel(job))}</span></label></div>
+      <div class="quick-tips">${[1, 2, 3, 5, 10].map((v) => `<button type="button" class="qt" data-action="tip-quick" data-v="${v}">${moneyRound(v)}</button>`).join('')}</div>
+      ${field('Or type it', `<input name="amount" type="number" inputmode="decimal" step="0.01" min="0" required>`)}
       <button class="btn primary block" type="submit">Add tip</button>
     </form>`);
-  setTimeout(() => $sheetBody.querySelector('[name=amount]')?.focus(), 250);
 }
 
 function clockOutForm() {
   const s = liveShift();
   const job = jobById(s.jobId);
   const d = s.delivery || {};
-  openSheet(`<h2>Clock out</h2>
-    <p class="muted">Started ${fmtTime(new Date(s.actualStart))} · <span data-elapsed="${s.actualStart}"></span></p>
+  openSheet(`<p class="eyebrow">Home time</p><h2>Finish shift</h2>
+    <p class="muted">Started ${fmtTime(new Date(s.actualStart))} · <span data-elapsed="${s.actualStart}"></span> on the clock</p>
     <form data-form="clockout">
-      ${field('Unpaid break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(s.breakMins)}">`)}
       ${job?.delivery ? `
-        ${field('Deliveries', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count)}">`, 'third')}
-        ${field('Cash tips', moneyInput('cashTips', round2(num(d.cashTips))), 'third')}
-        ${field('Card tips', moneyInput('cardTips', round2(num(d.cardTips))), 'third')}
-        ${field('Odometer start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`, 'half')}
-        ${field('Odometer end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`, 'half')}
-        ${field(`or ${unit()} driven`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
-      ` : ''}
-      <button class="btn danger block" type="submit">Clock out now</button>
+        <div class="three">
+          ${field('Drops', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count)}">`)}
+          ${field('Cash tips', moneyInput('cashTips', round2(num(d.cashTips))))}
+          ${field(esc(tipLabel(job)), moneyInput('cardTips', round2(num(d.cardTips))))}
+        </div>
+        <div class="three">
+          ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
+          ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`)}
+          ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
+        </div>` : ''}
+      ${field('Unpaid break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(s.breakMins)}">`)}
+      <button class="btn stop block" type="submit">Finish & see my night</button>
     </form>`);
   tick();
+}
+
+function wrapped(s, before) {
+  $toast.classList.remove('show');
+  const job = jobById(s.jobId);
+  const p = shiftPay(s, job);
+  const avg = summarize(state.shifts.filter((x) => x.id !== s.id && x.jobId === s.jobId && isWorked(x)), jobsById());
+  const wins = [];
+  if (before.total && p.total > before.total) wins.push('Best-paid shift yet');
+  if (job?.delivery && before.drops && p.deliveries > before.drops) wins.push('Most drops in a shift');
+  if (job?.delivery && before.tips && p.tips > before.tips) wins.push('Biggest tip night');
+  const milestones = [50, 100, 250, 500, 1000, 2000, 5000];
+  const crossed = milestones.filter((m) => before.lifetimeDrops < m && before.lifetimeDrops + p.deliveries >= m).pop();
+  if (crossed) wins.push(`${crossed.toLocaleString()} deliveries all time`);
+  const vs = avg.perHour && p.hours >= 1 ? p.total / p.hours - avg.perHour : null;
+  const line = (l, v) => (v ? `<li><span>${l}</span><span>${money(v)}</span></li>` : '');
+  openSheet(`<div class="wrapped">
+    <p class="eyebrow">Shift wrapped · ${fmtDate(parseKey(s.date))}</p>
+    <div class="w-total">${countUp(p.total)}</div>
+    <p class="muted">${fmtHours(p.hours)}${job?.delivery ? ` · ${plural(p.deliveries, 'drop')}` : ''}${p.hours >= 0.25 ? ` · ${money(p.total / p.hours)}/hr` : ''}</p>
+    ${wins.length ? `<div class="wins">${wins.map((w) => `<span>${icon('trophy')}${esc(w)}</span>`).join('')}</div>` : ''}
+    <ul class="receipt">
+      ${line('Wages', p.wage)}${line('Mileage pay', p.mileagePay)}${line('Cash tips', p.cashTips)}${line(tipLabel(job), p.cardTips)}
+      <li class="sum"><span>Total</span><span>${money(p.total)}</span></li>
+    </ul>
+    ${vs !== null && Math.abs(vs) >= 0.05 ? `<p class="vs ${vs > 0 ? 'up' : 'down'}">${vs > 0 ? '▲' : '▼'} ${money(Math.abs(vs))}/hr ${vs > 0 ? 'above' : 'below'} your usual</p>` : ''}
+    <button class="btn primary block" data-action="close-sheet">Done</button>
+  </div>`);
+  runCountUps();
+  if (wins.length) confetti();
+}
+
+function confetti() {
+  if (reduceMotion) return;
+  const c = document.createElement('canvas');
+  c.className = 'confetti';
+  document.body.appendChild(c);
+  const ctx = c.getContext('2d');
+  const dpr = devicePixelRatio || 1;
+  c.width = innerWidth * dpr;
+  c.height = innerHeight * dpr;
+  ctx.scale(dpr, dpr);
+  const cols = ['#f0b43c', '#ff6b3d', '#f3ede4', '#24a294'];
+  const bits = Array.from({ length: 90 }, () => ({ x: innerWidth / 2, y: innerHeight * 0.35, vx: (Math.random() - 0.5) * 12, vy: -Math.random() * 12 - 4, r: Math.random() * 6.28, vr: (Math.random() - 0.5) * 0.3, c: cols[(Math.random() * cols.length) | 0], w: 6 + Math.random() * 5 }));
+  const t0 = performance.now();
+  const frame = (t) => {
+    ctx.clearRect(0, 0, innerWidth, innerHeight);
+    for (const b of bits) {
+      b.vy += 0.35; b.vx *= 0.99; b.x += b.vx; b.y += b.vy; b.r += b.vr;
+      ctx.save(); ctx.translate(b.x, b.y); ctx.rotate(b.r); ctx.fillStyle = b.c; ctx.fillRect(-b.w / 2, -b.w / 4, b.w, b.w / 2); ctx.restore();
+    }
+    if (t - t0 < 2400) requestAnimationFrame(frame);
+    else c.remove();
+  };
+  requestAnimationFrame(frame);
 }
 
 function readDelivery(fd, prev = {}) {
@@ -533,22 +951,46 @@ function readDelivery(fd, prev = {}) {
 }
 
 const forms = {
+  welcome(fd, form, submitter) {
+    update((st) => (st.settings.name = (fd.get('name') || '').trim()));
+    jobForm(null, submitter?.value);
+  },
   job(fd, form) {
     const id = form.dataset.id;
-    const data = { name: fd.get('name').trim(), rate: num(fd.get('rate')), color: fd.get('color') || COLORS[0], delivery: fd.get('delivery') === 'on', perDelivery: num(fd.get('perDelivery')), perMile: num(fd.get('perMile')), costPerMile: num(fd.get('costPerMile')) };
+    const opt = (v) => (v === '' || v === null ? undefined : num(v));
+    const froms = fd.getAll('rc_from');
+    const rateChanges = froms.map((from, i) => ({ from, rate: opt(fd.getAll('rc_rate')[i]), perDelivery: opt(fd.getAll('rc_perDelivery')[i]), note: fd.getAll('rc_note')[i]?.trim() || undefined })).filter((c) => c.from);
+    const delivery = fd.get('delivery') === 'on';
+    const pay = { wage: fd.get('w_mode') === 'own' ? readSchedule(fd, 'w') : null };
+    if (delivery) {
+      pay.mileage = fd.get('m_mode') === 'own' ? readSchedule(fd, 'm') : fd.get('m_mode');
+      pay.tips = fd.get('t_mode') === 'own' ? readSchedule(fd, 't') : fd.get('t_mode');
+    }
+    const data = {
+      name: fd.get('name').trim(), rate: num(fd.get('rate')), color: fd.get('color') || COLORS[0], delivery,
+      perDelivery: num(fd.get('perDelivery')), perMile: num(fd.get('perMile')), costPerMile: num(fd.get('costPerMile')),
+      appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay,
+    };
     update((st) => {
       if (id) Object.assign(st.jobs.find((j) => j.id === id), data);
       else st.jobs.push({ id: uid(), ...data });
     });
     closeSheet();
-    toast(id ? 'Job saved' : 'Job added – you can start a shift from Home');
+    toast(id ? 'Saved' : "Job added. Hit Start shift when you're on.");
   },
   template(fd, form) {
     const id = form.dataset.id;
-    const data = { name: fd.get('name').trim(), short: fd.get('short').trim(), jobId: fd.get('jobId'), start: fd.get('start'), end: fd.get('end'), breakMins: num(fd.get('breakMins')), color: fd.get('color') || '' };
+    const data = {
+      name: fd.get('name').trim(), short: fd.get('short').trim(), jobId: fd.get('jobId'), icon: fd.get('icon') || 'none',
+      allDay: fd.get('allDay') === 'on', off: fd.get('paid') !== 'on', reminder: fd.get('reminder'),
+      start: fd.get('start') || '09:00', end: fd.get('end') || '17:00', breakMins: num(fd.get('breakMins')), color: fd.get('color') || COLORS[0],
+    };
     update((st) => {
-      if (id) Object.assign(st.templates.find((t) => t.id === id), data);
-      else st.templates.push({ id: uid(), ...data });
+      if (id) {
+        Object.assign(st.templates.find((t) => t.id === id), data);
+        // Keep future shifts of this type in step with its all-day / paid settings.
+        st.shifts.forEach((s) => { if (s.templateId === id && !isWorked(s) && !s.actualStart) Object.assign(s, { allDay: data.allDay, off: data.off }); });
+      } else st.templates.push({ id: uid(), ...data });
     });
     closeSheet();
     toast('Shift type saved');
@@ -569,13 +1011,17 @@ const forms = {
       otherTips: num(fd.get('otherTips')) || undefined,
       notes: fd.get('notes').trim(),
     };
-    if (job?.delivery) data.delivery = readDelivery(fd, existing?.delivery);
+    const tpl = templateById(data.templateId);
+    data.allDay = !!tpl?.allDay;
+    data.off = !!tpl?.off;
+    if (job?.delivery && !data.off) data.delivery = readDelivery(fd, existing?.delivery);
+    const wasMissing = existing && !num(existing.delivery?.count) && num(data.delivery?.count);
     update((st) => {
       if (existing) {
         if (live) {
           if (data.start !== hhmm(new Date(existing.actualStart)) || data.date !== existing.date) existing.actualStart = atTime(data.date, data.start).toISOString();
         } else {
-          delete existing.actualStart; // times in the form are now the source of truth
+          delete existing.actualStart;
           delete existing.actualEnd;
         }
         Object.assign(existing, data);
@@ -585,7 +1031,11 @@ const forms = {
       }
     });
     closeSheet();
-    toast('Shift saved');
+    if (wasMissing) {
+      const p = shiftPay(existing, job);
+      const left = needsDetails().length;
+      toast(`Logged: ${money(p.total)}${left ? ` · ${left} to go` : ' · all caught up'}`);
+    } else toast('Saved');
   },
   tip(fd, form) {
     const amount = round2(num(fd.get('amount')));
@@ -597,18 +1047,16 @@ const forms = {
       const d = (s.delivery ||= { count: 0, cashTips: 0, cardTips: 0, drops: [] });
       d.drops ||= [];
       const drop = d.drops.find((x) => x.id === form.dataset.drop) || d.drops[d.drops.length - 1];
-      if (drop && !drop.tip) {
-        drop.tip = amount;
-        drop.tipType = type;
-      } else if (drop) {
-        drop.tip = round2(drop.tip + amount);
-        if (drop.tipType !== type) drop.tipType = 'mixed';
+      if (drop) {
+        drop.tip = round2(num(drop.tip) + amount);
+        drop.tipType = drop.tipType && drop.tipType !== type ? 'mixed' : type;
       }
       if (type === 'cash') d.cashTips = round2(num(d.cashTips) + amount);
       else d.cardTips = round2(num(d.cardTips) + amount);
     });
     closeSheet();
-    toast(`${money(amount)} ${type} tip added`);
+    navigator.vibrate?.([20, 40, 20]);
+    toast(`+${money(amount)} tip`);
   },
   odo(fd) {
     update(() => {
@@ -621,6 +1069,7 @@ const forms = {
   clockout(fd) {
     const s = liveShift();
     const job = jobById(s.jobId);
+    const before = records(s.id);
     update((st) => {
       const now = new Date();
       s.actualEnd = now.toISOString();
@@ -630,21 +1079,19 @@ const forms = {
       if (job?.delivery) s.delivery = readDelivery(fd, s.delivery);
       st.live = null;
     });
-    closeSheet();
-    const p = shiftPay(s, job);
-    toast(`Shift done: ${fmtHours(p.hours)}, ${money(p.total)}${job?.delivery ? ` (${money(p.tips)} tips)` : ''}`);
+    wrapped(s, before);
   },
 };
 
 // ---------- actions ----------
 const actions = {
-  go: (el) => { ui.view = el.dataset.view; render(); window.scrollTo(0, 0); },
+  go: (el) => go(el.dataset.view),
   'new-job': (el) => jobForm(null, el.dataset.preset),
-  'edit-job': (el) => jobForm(jobById(el.dataset.id)),
+  'edit-job': (el) => jobForm(jobById(el.dataset.id), null, el.dataset.focus),
   'delete-job': (el) => {
     const id = el.dataset.id;
     const n = state.shifts.filter((s) => s.jobId === id).length;
-    if (!confirm(`Delete this job${n ? ` and its ${n} shift${n > 1 ? 's' : ''}` : ''}?`)) return;
+    if (!confirm(`Delete this job${n ? ` and its ${plural(n, 'shift')}` : ''}?`)) return;
     update((st) => {
       st.jobs = st.jobs.filter((j) => j.id !== id);
       st.templates = st.templates.filter((t) => t.jobId !== id);
@@ -653,10 +1100,25 @@ const actions = {
     });
     closeSheet();
   },
+  'rc-add': () => {
+    document.getElementById('rc-list').insertAdjacentHTML('beforeend', rcRow());
+    document.querySelector('#rc-list .rc-row:last-child input')?.focus();
+  },
+  'rc-remove': (el) => el.closest('.rc-row').remove(),
   'new-template': () => templateForm(),
+  'type-preset': (el) => templateForm(null, TYPE_PRESETS[Number(el.dataset.i)]),
+  'sync-calendar': () => calendarSheet(),
+  'do-export-ics': () => {
+    const from = dateKey(addDays(new Date(), -1));
+    const list = state.shifts.filter((s) => s.date >= from);
+    download('workmate-shifts.ics', shiftsIcs(list), 'text/calendar');
+    update((st) => (st.settings.lastCalendarExport = new Date().toISOString()));
+    closeSheet();
+    toast(`${plural(list.length, 'shift')} sent. Open the file to add them.`);
+  },
   'edit-template': (el) => templateForm(templateById(el.dataset.id)),
   'delete-template': (el) => {
-    if (!confirm('Delete this shift type? Existing shifts are kept.')) return;
+    if (!confirm('Delete this shift type? Shifts already on the calendar stay.')) return;
     update((st) => {
       st.templates = st.templates.filter((t) => t.id !== el.dataset.id);
       st.shifts.forEach((s) => { if (s.templateId === el.dataset.id) delete s.templateId; });
@@ -666,6 +1128,16 @@ const actions = {
   },
   'new-shift': (el) => shiftForm(null, el.dataset.date),
   'edit-shift': (el) => shiftForm(shiftById(el.dataset.id)),
+  'quick-fill': (el) => shiftForm(shiftById(el.dataset.id), null, true),
+  'expand-form': (el) => {
+    $sheetBody.querySelector('.collapse')?.classList.remove('collapse');
+    el.remove();
+  },
+  'skip-details': (el) => {
+    if (!confirm('Remove this shift? (Pick this if you didn’t end up working it.)')) return;
+    update((st) => (st.shifts = st.shifts.filter((s) => s.id !== el.dataset.id)));
+    closeSheet();
+  },
   'delete-shift': (el) => {
     if (!confirm('Delete this shift?')) return;
     update((st) => (st.shifts = st.shifts.filter((s) => s.id !== el.dataset.id)));
@@ -684,7 +1156,7 @@ const actions = {
     openDay(el.dataset.date);
   },
   'clock-in': (el) => {
-    if (liveShift()) return toast('You are already clocked in.');
+    if (liveShift()) return toast("You're already on shift.");
     const now = new Date();
     update((st) => {
       let s = el.dataset.id && shiftById(el.dataset.id);
@@ -697,13 +1169,14 @@ const actions = {
       if (jobById(s.jobId)?.delivery) s.delivery ||= { count: 0, cashTips: 0, cardTips: 0, drops: [] };
       st.live = { shiftId: s.id };
     });
-    toast('Clocked in – drive safe!');
+    navigator.vibrate?.(30);
+    toast('Clocked in. Drive safe.');
   },
   'clock-out': () => clockOutForm(),
   drop: () => {
     let dropId, count;
+    const s = liveShift();
     update(() => {
-      const s = liveShift();
       const d = (s.delivery ||= { count: 0, cashTips: 0, cardTips: 0, drops: [] });
       d.drops ||= [];
       dropId = uid();
@@ -711,8 +1184,18 @@ const actions = {
       d.count = num(d.count) + 1;
       count = d.count;
     });
-    navigator.vibrate?.(30);
-    toast(`Delivery #${count} logged`, { label: 'Add tip', fn: () => tipForm(dropId) });
+    navigator.vibrate?.(25);
+    const per = ratesOn(jobById(s.jobId), s.date).perDelivery;
+    const btn = document.querySelector('.drop-btn');
+    document.getElementById('drop-count')?.classList.add('bump');
+    if (btn && per) {
+      const f = document.createElement('span');
+      f.className = 'float-up';
+      f.textContent = `+${money(per)}`;
+      btn.appendChild(f);
+      setTimeout(() => f.remove(), 900);
+    }
+    toast(`Drop ${count} done`, { label: 'Add tip', fn: () => tipForm(dropId) });
   },
   'undo-drop': () => {
     update(() => {
@@ -725,7 +1208,7 @@ const actions = {
       }
       d.count = num(d.count) - 1;
     });
-    toast('Last delivery removed');
+    toast('Last drop removed');
   },
   tip: () => tipForm(),
   'tip-quick': (el) => {
@@ -735,15 +1218,16 @@ const actions = {
   },
   odo: () => {
     const d = liveShift()?.delivery || {};
-    openSheet(`<h2>Starting odometer</h2><form data-form="odo">${field('Odometer reading at start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}" autofocus>`)}<p class="muted small">You'll enter the end reading when you clock out.</p><button class="btn primary block">Save</button></form>`);
+    openSheet(`<p class="eyebrow">Mileage</p><h2>Starting odometer</h2><form data-form="odo">${field('Reading now', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}<p class="fine">You'll put the end reading in when you finish.</p><button class="btn primary block">Save</button></form>`);
+    setTimeout(() => $sheetBody.querySelector('input')?.focus(), 260);
   },
   'toast-act': () => { $toast.classList.remove('show'); toast.act?.(); },
   'cal-move': (el) => { ui.calMonth = addMonths(ui.calMonth, num(el.dataset.n)); render(); },
   'cal-today': () => { ui.calMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1); render(); },
   paint: (el) => { ui.paint = ui.paint === el.dataset.id ? null : el.dataset.id; render(); },
   day: (el) => (ui.paint ? togglePaint(el.dataset.date) : openDay(el.dataset.date)),
-  'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(); },
-  'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(); },
+  'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(true); },
+  'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(true); },
   'bar-tip': (el) => {
     document.querySelectorAll('.bar.sel').forEach((b) => b.classList.remove('sel'));
     el.classList.add('sel');
@@ -754,15 +1238,11 @@ const actions = {
     download(`workmate-shifts-${dateKey(from)}-to-${dateKey(to)}.csv`, shiftsCsv(shiftsBetween(state.shifts, dateKey(from), dateKey(to))), 'text/csv');
   },
   'export-csv-all': () => download(`workmate-shifts-all-${todayKey()}.csv`, shiftsCsv(state.shifts), 'text/csv'),
-  'export-ics': () => {
-    const upcoming = state.shifts.filter((s) => s.date >= dateKey(addDays(new Date(), -7)));
-    download('workmate-shifts.ics', shiftsIcs(upcoming), 'text/calendar');
-    toast('Open the file to add shifts to your phone calendar');
-  },
+  'export-ics': () => calendarSheet(),
   'export-backup': () => download(backupName(), backupJson(), 'application/json'),
   import: () => document.getElementById('import-file').click(),
   reset: () => {
-    if (!confirm('Erase ALL WorkMate data on this device? Export a backup first if unsure.')) return;
+    if (!confirm('Erase ALL WorkMate data on this phone? Save a backup first if unsure.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
     replaceAll({});
     toast('All data erased');
@@ -784,21 +1264,39 @@ document.addEventListener('submit', (e) => {
   const form = e.target.closest('[data-form]');
   if (!form) return;
   e.preventDefault();
-  forms[form.dataset.form]?.(new FormData(form), form);
+  forms[form.dataset.form]?.(new FormData(form), form, e.submitter);
+});
+
+document.addEventListener('input', (e) => {
+  const form = e.target.closest('form[data-form="job"]');
+  if (form) refreshSchedules(form);
+  const tf = e.target.closest('form[data-form="template"]');
+  if (tf) refreshTypePreview(tf);
 });
 
 document.addEventListener('change', (e) => {
+  const jobFormEl = e.target.closest('form[data-form="job"]');
+  if (jobFormEl) refreshSchedules(jobFormEl);
+  const tf = e.target.closest('form[data-form="template"]');
+  if (tf) refreshTypePreview(tf);
   const el = e.target.closest('[data-change]');
   if (!el) return;
   switch (el.dataset.change) {
     case 'setting': {
-      const v = el.dataset.key === 'weekStart' ? Number(el.value) : el.value;
-      update((st) => (st.settings[el.dataset.key] = v));
+      const k = el.dataset.key;
+      const v = k === 'weekStart' ? Number(el.value) : k === 'weeklyGoal' ? (el.value === '' ? undefined : num(el.value)) : el.value;
+      update((st) => (st.settings[k] = v));
       break;
     }
-    case 'toggle-section':
-      document.querySelector(el.dataset.target).hidden = !el.checked;
+    case 'received': {
+      const v = el.value === '' ? undefined : round2(num(el.value));
+      update((st) => {
+        st.received ||= {};
+        if (v === undefined) delete st.received[el.dataset.key];
+        else st.received[el.dataset.key] = v;
+      });
       break;
+    }
     case 'shift-job':
       document.getElementById('shift-del').hidden = !jobById(el.value)?.delivery;
       break;
@@ -810,7 +1308,8 @@ document.addEventListener('change', (e) => {
       if (f.end) f.end.value = t.end;
       f.breakMins.value = num(t.breakMins);
       f.jobId.value = t.jobId;
-      document.getElementById('shift-del').hidden = !jobById(t.jobId)?.delivery;
+      document.getElementById('shift-del').hidden = !jobById(t.jobId)?.delivery || !!t.off;
+      f.querySelector('[data-shift-times]').hidden = !!t.allDay;
       break;
     }
     case 'stats-job':
@@ -826,37 +1325,45 @@ document.getElementById('import-file').addEventListener('change', async (e) => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    if (!Array.isArray(data.shifts) || !Array.isArray(data.jobs)) throw new Error('Not a WorkMate backup');
-    if (state.shifts.length && !confirm(`Replace your current data with this backup (${data.shifts.length} shifts)?`)) return;
+    if (!Array.isArray(data.shifts) || !Array.isArray(data.jobs)) throw new Error('That file is not a WorkMate backup');
+    if (state.shifts.length && !confirm(`Replace what's on this phone with this backup (${plural(data.shifts.length, 'shift')})?`)) return;
     delete data.app;
     delete data.exportedAt;
     replaceAll(data);
     toast('Backup restored');
   } catch (err) {
-    alert(`Could not restore: ${err.message}`);
+    alert(`Couldn't restore: ${err.message}`);
   }
 });
 
-document.querySelectorAll('.tabbar [data-view]').forEach((b) =>
-  b.addEventListener('click', () => {
-    ui.view = b.dataset.view;
-    if (ui.view !== 'calendar') ui.paint = null;
-    render();
-    window.scrollTo(0, 0);
-  })
-);
+document.querySelectorAll('.tabbar [data-view]').forEach((b) => b.addEventListener('click', () => go(b.dataset.view)));
 
 $sheet.addEventListener('click', (e) => { if (e.target === $sheet) closeSheet(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$sheet.hidden) closeSheet(); });
 
-// Re-render when returning to the app (e.g. after midnight, or the live timer drifting in background).
+// Swipe the sheet down to close it.
+(() => {
+  const sheet = $sheet.querySelector('.sheet');
+  let y0 = null, dy = 0;
+  sheet.addEventListener('touchstart', (e) => { y0 = sheet.scrollTop <= 0 ? e.touches[0].clientY : null; dy = 0; }, { passive: true });
+  sheet.addEventListener('touchmove', (e) => {
+    if (y0 === null) return;
+    dy = Math.max(0, e.touches[0].clientY - y0);
+    if (dy > 0) sheet.style.transform = `translateY(${dy}px)`;
+  }, { passive: true });
+  sheet.addEventListener('touchend', () => {
+    sheet.style.transform = '';
+    if (y0 !== null && dy > 90) closeSheet();
+    y0 = null;
+  });
+})();
+
 document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
 
-render();
+render(true);
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 
-// Exposed for debugging in the browser console.
 window.workmate = { state: () => state, save, deliveryMiles };

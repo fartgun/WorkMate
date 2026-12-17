@@ -3,6 +3,10 @@ import { atTime, addDays, parseKey, dateKey, num } from './util.js';
 
 /** Start/end Date of a shift. Uses clocked times when present, otherwise scheduled. */
 export function shiftTimes(shift, now = new Date()) {
+  if (shift.allDay) {
+    const start = atTime(shift.date, '00:00');
+    return { start, end: addDays(start, 1) };
+  }
   let start = shift.actualStart ? new Date(shift.actualStart) : atTime(shift.date, shift.start);
   let end;
   if (shift.actualEnd) end = new Date(shift.actualEnd);
@@ -15,6 +19,7 @@ export function shiftTimes(shift, now = new Date()) {
 }
 
 export function shiftHours(shift, now) {
+  if (shift.off) return 0;
   const { start, end } = shiftTimes(shift, now);
   const h = (end - start) / 36e5 - num(shift.breakMins) / 60;
   return Math.max(0, h);
@@ -28,16 +33,29 @@ export function deliveryMiles(d) {
   return num(d.miles);
 }
 
+const RATE_KEYS = ['rate', 'perDelivery', 'perMile'];
+const isSet = (v) => v !== undefined && v !== null && v !== '';
+
+/** A job's pay rates in force on a date: the base rates, overridden by any rate changes dated on or before it. */
+export function ratesOn(job, date) {
+  const r = Object.fromEntries(RATE_KEYS.map((k) => [k, num(job?.[k])]));
+  const changes = [...(job?.rateChanges || [])].filter((c) => c.from && c.from <= date).sort((a, b) => a.from.localeCompare(b.from));
+  for (const c of changes) for (const k of RATE_KEYS) if (isSet(c[k])) r[k] = num(c[k]);
+  return r;
+}
+
 /** Money breakdown for one shift. */
 export function shiftPay(shift, job, now) {
+  if (shift.off) return { hours: 0, rate: 0, wage: 0, deliveries: 0, miles: 0, mileagePay: 0, cashTips: 0, cardTips: 0, tips: 0, fuelCost: 0, total: 0, net: 0 };
   const hours = shiftHours(shift, now);
-  const rate = shift.rate !== undefined && shift.rate !== '' && shift.rate !== null ? num(shift.rate) : num(job?.rate);
+  const rates = ratesOn(job, shift.date);
+  const rate = isSet(shift.rate) ? num(shift.rate) : rates.rate;
   const wage = hours * rate;
   const d = shift.delivery || {};
   const isDelivery = !!job?.delivery;
   const deliveries = isDelivery ? num(d.count) : 0;
   const miles = isDelivery ? deliveryMiles(d) : 0;
-  const mileagePay = isDelivery ? deliveries * num(job.perDelivery) + miles * num(job.perMile) : 0;
+  const mileagePay = isDelivery ? deliveries * rates.perDelivery + miles * rates.perMile : 0;
   const cashTips = isDelivery ? num(d.cashTips) : 0;
   const cardTips = isDelivery ? num(d.cardTips) : 0;
   const tips = cashTips + cardTips + num(shift.otherTips);
@@ -48,6 +66,7 @@ export function shiftPay(shift, job, now) {
 
 /** Has this shift happened (or is happening)? */
 export function isWorked(shift, now = new Date()) {
+  if (shift.off) return false;
   if (shift.actualStart) return true;
   return shiftTimes(shift, now).start <= now;
 }
@@ -55,6 +74,7 @@ export function isWorked(shift, now = new Date()) {
 export function summarize(shifts, jobsById, now = new Date()) {
   const sum = { shifts: 0, hours: 0, wage: 0, mileagePay: 0, tips: 0, cashTips: 0, cardTips: 0, deliveries: 0, miles: 0, fuelCost: 0, total: 0, net: 0, deliveryHours: 0 };
   for (const s of shifts) {
+    if (s.off) continue;
     const job = jobsById[s.jobId];
     const p = shiftPay(s, job, now);
     sum.shifts++;

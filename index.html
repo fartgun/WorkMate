@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>WorkMate</title>
-  <meta name="description" content="Shift planner and pay tracker">
-  <meta name="theme-color" content="#0f172a">
+  <meta name="description" content="Your rota, your pay, your tips">
+  <meta name="theme-color" content="#13110e" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f0e6" media="(prefers-color-scheme: light)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -13,21 +14,25 @@
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="preload" href="fonts/bricolage.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
-  <header class="topbar"><span class="brand">WorkMate</span></header>
+  <template id="brand-mark"><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M7 17l11 31 14-22 14 22 11-31" fill="none" stroke="currentColor" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 13l4 7M50 13l-4 7" stroke="currentColor" stroke-width="4" stroke-linecap="round"/></svg></template>
+
   <main id="main" class="main"></main>
 
-  <nav class="tabbar">
-    <button data-view="home"><svg viewBox="0 0 24 24"><path d="M3 11l9-7 9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Today</button>
-    <button data-view="calendar"><svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/></svg>Calendar</button>
-    <button data-view="stats"><svg viewBox="0 0 24 24"><path d="M5 20V11M12 20V4M19 20v-6"/></svg>Stats</button>
-    <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>Settings</button>
+  <nav class="tabbar" aria-label="Sections">
+    <button data-view="home"><svg viewBox="0 0 24 24"><path d="M4 10.5L12 4l8 6.5V20H15v-5.5H9V20H4z"/></svg><span>Today</span></button>
+    <button data-view="calendar"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8 3v4M16 3v4"/></svg><span>Rota</span></button>
+    <button data-view="pay"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="13" rx="3"/><path d="M3 10.5h18M7 15h4"/></svg><span>Pay</span></button>
+    <button data-view="stats"><svg viewBox="0 0 24 24"><path d="M5 20v-7M12 20V5M19 20v-10"/></svg><span>Stats</span></button>
+    <button data-view="settings"><svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20c.8-3.5 3.6-5.5 7-5.5s6.2 2 7 5.5"/></svg><span>You</span></button>
   </nav>
 
   <div id="sheet" class="sheet-backdrop" hidden>
     <div class="sheet" role="dialog" aria-modal="true">
+      <span class="grab" aria-hidden="true"></span>
       <button class="sheet-close" data-action="close-sheet" aria-label="Close">×</button>
       <div id="sheet-body"></div>
     </div>

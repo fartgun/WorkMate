@@ -7,16 +7,22 @@ No account, no server, no subscription: all data stays on your device.
 
 **Scheduling (works for any job)**
 - Multiple jobs, each with its own colour and hourly rate
-- Shift types (e.g. "Close 17:00–23:00") for one-tap scheduling
+- Shift types with icons, colours, all-day and not-paid types (Annual leave, Sick, Appointment) and per-type reminders
 - Month calendar with **quick-add mode**: pick a shift type, tap days to add/remove
 - Repeat a shift weekly, duplicate shifts, overnight shifts, unpaid breaks, per-shift rate overrides
-- Export shifts to your phone's calendar (.ics, with a 1-hour reminder)
+- Send shifts to your phone's calendar (.ics) with reminders, which your calendar turns into notifications
 
 **Delivery driving (switch on per job)**
 - Live shift mode: clock in/out, running timer and earnings
 - Big **+1 Delivery** button, quick tip entry (cash / card), undo
 - Odometer start/end or distance driven; pay per delivery and/or per mile
 - Optional fuel cost per mile for "after fuel" earnings
+
+**Pay**
+- Separate pay schedules per job: wages (e.g. every 4 weeks on a Monday), mileage pay (e.g. weekly on Wednesday) and app tips
+- Weekly / fortnightly / 4-weekly, monthly on a date, last Friday of the month, last working day
+- Rate changes with start dates (e.g. per-drop rate dropping from 1.80 to 1.30)
+- Pay tab: what's landing on each payday and the work it covers, plus "actually got" to check your payslip
 
 **Stats**
 - Week / month / year / all-time totals: wages, mileage pay, tips, hours, all-in hourly rate
@@ -55,3 +61,7 @@ Any static file server works, e.g. `python3 -m http.server` then open http://loc
 - `js/store.js` – saved data
 - `js/exporters.js` – CSV, calendar and backup exports
 - `sw.js`, `manifest.webmanifest`, `icons/` – offline support and install
+
+## Credits
+
+Font: [Bricolage Grotesque](https://github.com/ateliertriay/bricolage) (SIL Open Font License), bundled in `fonts/` so the app works offline.

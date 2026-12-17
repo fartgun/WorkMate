@@ -87,4 +87,4 @@ export function download(filename, text, type = 'text/plain') {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-export const COLORS = ['#3b82f6', '#ef4444', '#22c55e', '#f59e0b', '#a855f7', '#14b8a6', '#ec4899', '#64748b'];
+export const COLORS = ['#e5484d', '#f76b15', '#f0b43c', '#46a758', '#12a594', '#0090ff', '#3e63dd', '#8e4ec6', '#d6409f', '#a18072', '#8d8d8d', '#5c5c5c'];

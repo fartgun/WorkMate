@@ -1,8 +1,8 @@
-// Offline support: serve the app shell from cache, refresh it in the background.
-const CACHE = 'workmate-v1';
+// Offline support: cache the app so it opens without signal.
+const CACHE = 'workmate-v2';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest',
-  'js/app.js', 'js/store.js', 'js/calc.js', 'js/util.js', 'js/exporters.js',
+  'js/app.js', 'js/store.js', 'js/calc.js', 'js/util.js', 'js/exporters.js', 'js/pay.js', 'js/icons.js', 'fonts/bricolage.woff2',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
@@ -16,19 +16,18 @@ self.addEventListener('activate', (e) => {
   );
 });
 
-// Stale-while-revalidate: instant load offline, picks up updates on the next open.
+// Network first, so new versions show up straight away; fall back to the cache when offline.
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   e.respondWith(
     caches.open(CACHE).then(async (cache) => {
-      const cached = await cache.match(e.request, { ignoreSearch: true });
-      const fresh = fetch(e.request)
-        .then((res) => {
-          if (res.ok) cache.put(e.request, res.clone());
-          return res;
-        })
-        .catch(() => cached);
-      return cached || fresh;
+      try {
+        const res = await fetch(e.request, { cache: 'no-cache' });
+        if (res.ok) cache.put(e.request, res.clone());
+        return res;
+      } catch {
+        return (await cache.match(e.request, { ignoreSearch: true })) || (await cache.match('index.html'));
+      }
     })
   );
 });
