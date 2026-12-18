@@ -373,3 +373,16 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 
 .rc-row .wide { grid-column: 2 / -1; }
 .field span small { color: var(--gold); font-weight: 650; }
+.live-actions:has(> button:nth-child(2):last-child) { grid-template-columns: repeat(2, 1fr); }
+.profile-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; width: 100%; text-align: left; background: var(--surface-2); border: 1px solid var(--line); border-radius: 16px; padding: 13px 16px; margin-top: 8px; color: var(--text); font: inherit; }
+.profile-btn b { font-size: 1.02rem; font-weight: 750; }
+.profile-btn small { color: var(--muted); font-size: .8rem; }
+.profile-btn.primary { background: var(--gold); border-color: var(--gold); color: var(--on-gold); }
+.profile-btn.primary small { color: color-mix(in srgb, var(--on-gold) 75%, transparent); }
+.fine.center { text-align: center; margin: 14px 0 0; }
+.seg { display: flex; flex-wrap: wrap; gap: 6px; }
+.seg label { position: relative; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span { display: inline-block; padding: 8px 13px; border-radius: 99px; border: 1px solid var(--line); background: var(--surface-2); font-weight: 600; font-size: .9rem; }
+.seg input:checked + span { background: var(--gold); border-color: var(--gold); color: var(--on-gold); }
+.seg input:focus-visible + span { outline: 2px solid var(--gold); outline-offset: 2px; }

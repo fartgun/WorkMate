@@ -65,7 +65,7 @@ async function check(name, fn) {
 
     await check('set up delivery job with pay schedules and a rate change', async () => {
       await p.fill('[name=name]', 'Griffin');
-      await p.click('text=Set up my delivery job');
+      await p.click('.profile-btn[value=dominos]');
       await p.fill('[name=rate]', '12.76');
       await p.fill('[name=perDelivery]', '1.80');
       await p.fill('[name=farExtra]', '0.25');
@@ -84,6 +84,9 @@ async function check(name, fn) {
       assert.equal(st.jobs[0].pay.mileage.lag, 2);
       assert.equal(st.jobs[0].rateChanges[0].perDelivery, 1.3);
       assert.equal(st.jobs[0].farExtra, 0.25);
+      assert.equal(st.jobs[0].profile, 'dominos');
+      assert.equal(st.jobs[0].vehicle, 'car');
+      assert.deepEqual(st.templates.map((t) => t.name).sort(), ['Close', 'Late', 'Rush'], "Domino's profile sets up rota types");
       assert.equal(st.settings.name, 'Griffin');
     });
 
@@ -340,6 +343,37 @@ async function check(name, fn) {
       await p.reload();
       await p.waitForSelector('.page-head');
       assert.equal((await state()).shifts.length, before);
+    });
+
+    await check('second job: Deliveroo on a moped, order pay entered at the end', async () => {
+      await p.clock.setFixedTime(new Date('2026-12-27T18:00:00Z'));
+      await p.goto(BASE);
+      await tab('settings');
+      await p.click('[data-action=pick-profile]');
+      await p.click('.profile-btn[data-preset=deliveroo]');
+      await p.check('[name=vehicle][value=moped]', { force: true });
+      await submitSheet();
+      let st = await state();
+      const j = st.jobs.find((x) => x.profile === 'deliveroo');
+      assert.ok(j && j.gig && j.delivery, 'gig delivery job');
+      assert.equal(j.vehicle, 'moped');
+      assert.equal(j.rate, 0);
+      assert.equal(j.pay.tips, 'wage', 'in-app tips come with the payout');
+      await tab('home');
+      await p.click(`[data-action=clock-in][data-job="${j.id}"]`);
+      for (let i = 0; i < 4; i++) await p.click('.drop-btn');
+      await p.clock.setFixedTime(new Date('2026-12-27T21:00:00Z'));
+      await p.click('[data-action=clock-out]');
+      await p.fill('[name=fees]', '31.40');
+      await p.fill('[name=cardTips]', '3');
+      await submitSheet();
+      await p.waitForSelector('.wrapped');
+      assert.match(await p.textContent('.wrapped'), /£34\.40/, 'order pay + tips');
+      await p.click('.wrapped [data-action=close-sheet]');
+      st = await state();
+      const s = st.shifts.find((x) => x.jobId === j.id);
+      assert.equal(s.delivery.fees, 31.4);
+      assert.equal(s.delivery.count, 4);
     });
 
     await check('light mode renders', async () => {

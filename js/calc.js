@@ -50,9 +50,11 @@ export function shiftPay(shift, job, now) {
   const hours = shiftHours(shift, now);
   const rates = ratesOn(job, shift.date);
   const rate = isSet(shift.rate) ? num(shift.rate) : rates.rate;
-  const wage = hours * rate;
   const d = shift.delivery || {};
   const isDelivery = !!job?.delivery;
+  // Gig apps (Uber Eats, Deliveroo, Just Eat) pay per order: the shift's order pay counts as its wage.
+  const fees = isDelivery ? num(d.fees) : 0;
+  const wage = hours * rate + fees;
   const deliveries = isDelivery ? num(d.count) : 0;
   const miles = isDelivery ? deliveryMiles(d) : 0;
   // Far drops are counted within deliveries and earn the job's far-drop extra on top.

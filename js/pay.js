@@ -133,6 +133,6 @@ export function periodAmount(stream, period, shifts, now = new Date()) {
 
 export const streamKey = (stream, period) => `${stream.job.id}:${stream.key}:${period.payday}`;
 
-export const streamLabel = (stream) => stream.components.map((c) => (c === 'tips' ? stream.job.appTipLabel || COMPONENTS.tips.label : COMPONENTS[c].label)).join(' + ');
+export const streamLabel = (stream) => stream.components.map((c) => (c === 'tips' ? stream.job.appTipLabel || COMPONENTS.tips.label : c === 'wage' && stream.job.gig ? 'App payout' : COMPONENTS[c].label)).join(' + ');
 
 export const defaultSchedule = (type = 'weekly') => ({ type, every: 1, anchor: '', day: 28, weekday: 5, weekendAdjust: true, monthPeriod: 'payday', lag: 1 });

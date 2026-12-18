@@ -169,3 +169,11 @@ test('far drops earn the extra on top, capped at the drop count, and follow rate
   assert.equal(shiftPay({ ...s, delivery: { count: 2, far: 5 } }, j).mileagePay.toFixed(2), '4.10');
   assert.equal(shiftPay(s, job).mileagePay, 18, 'no far extra set: unchanged');
 });
+
+test('gig order pay counts as the shift wage', () => {
+  const gig = { id: 'g', delivery: true, gig: true, rate: 0, perDelivery: 0, perMile: 0 };
+  const s = { date: '2026-12-27', start: '18:00', end: '21:00', breakMins: 0, delivery: { count: 4, fees: 31.4, cardTips: 3 } };
+  const p = shiftPay(s, gig);
+  assert.equal(p.wage, 31.4);
+  assert.equal(p.total.toFixed(2), '34.40');
+});

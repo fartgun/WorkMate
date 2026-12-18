@@ -221,7 +221,7 @@ function viewHome() {
   if (unwrapped && !live) {
     html += `<button class="nudge" data-action="wrap-up" data-id="${unwrapped.id}">
       ${icon('pen')}
-      <span class="grow"><b>Add your mileage</b><small>${fmtDate(parseKey(unwrapped.date))} · odometer${farOnFor(jobById(unwrapped.jobId)) ? ', far drops' : ''} and tips</small></span>
+      <span class="grow"><b>Add your mileage</b><small>${fmtDate(parseKey(unwrapped.date))} · distance${farOnFor(jobById(unwrapped.jobId)) ? ', far drops' : ''} and tips</small></span>
       ${icon('arrow')}
     </button>`;
   }
@@ -261,8 +261,8 @@ function viewWelcome() {
     <p>Your rota, your pay, your tips. All in one place, and it's all yours: nothing leaves this phone.</p>
     <form data-form="welcome">
       ${field('What should I call you?', `<input name="name" placeholder="Your name" autocomplete="given-name" value="${esc(state.settings.name || '')}">`)}
-      <button class="btn primary block" name="preset" value="delivery">Set up my delivery job</button>
-      <button class="btn block" name="preset" value="">Set up a different job</button>
+      <p class="fine center">What kind of work is it?</p>
+      ${PROFILES.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
     </form>
     <button class="link center-link" data-action="import">Restore from a backup</button>
   </section>`;
@@ -308,7 +308,7 @@ function liveCard(s) {
       </button>
       <div class="live-actions">
         <button data-action="tip"><b>${money(p.tips)}</b><small>Add tip</small></button>
-        <button data-action="odo"><b>${d.odoStart ? esc(d.odoStart) : '—'}</b><small>Odometer</small></button>
+        ${hasOdo(job) ? `<button data-action="odo"><b>${d.odoStart ? esc(d.odoStart) : '—'}</b><small>Odometer</small></button>` : ''}
         <button data-action="undo-drop" ${num(d.count) ? '' : 'disabled'}><b>↶</b><small>Undo</small></button>
       </div>
       ${drops.length ? `<ol class="drop-log">${drops.map((x, i) => `<li><span>Drop ${num(d.count) - i}</span><span>${fmtTime(new Date(x.at))}</span><span class="${x.tip ? 'tipped' : ''}">${x.tip ? `+${money(x.tip)} ${x.tipType === 'cash' ? 'cash' : esc(tipLabel(job))}` : '·'}</span></li>`).join('')}</ol>` : ''}
@@ -655,10 +655,10 @@ function viewSettings() {
   const r = records();
   return `<header class="page-head"><p class="eyebrow">Settings</p><h1>${esc(st.name?.trim() || 'You')}</h1>
       ${r.lifetimeDrops ? `<p class="muted">${r.lifetimeDrops.toLocaleString()} deliveries logged · best night ${money(r.total)}</p>` : ''}</header>
-    <section class="block"><div class="block-head"><h2>Jobs</h2><button class="link" data-action="new-job">Add job</button></div>
+    <section class="block"><div class="block-head"><h2>Jobs</h2><button class="link" data-action="pick-profile">Add job</button></div>
       ${state.jobs.map((j) => {
         const rt = ratesOn(j, todayKey());
-        return `<button class="row" data-action="edit-job" data-id="${j.id}" style="--c:${j.color}"><span class="tick"></span><span class="grow"><span class="title">${esc(j.name)}</span><span class="sub">${money(rt.rate)}/hr${j.delivery ? ` · ${money(rt.perDelivery)} a drop` : ''}${payStreams(j).length ? ' · paydays set' : ''}</span></span><span class="chev">›</span></button>`;
+        return `<button class="row" data-action="edit-job" data-id="${j.id}" style="--c:${j.color}"><span class="tick"></span><span class="grow"><span class="title">${esc(j.name)}</span><span class="sub">${money(rt.rate)}/hr${j.delivery ? ` · ${money(rt.perDelivery)} a drop · ${(VEHICLES.find((v) => v[0] === (j.vehicle || 'car')) || VEHICLES[0])[1].toLowerCase()}` : ''}${payStreams(j).length ? ' · paydays set' : ''}</span></span><span class="chev">›</span></button>`;
       }).join('') || '<p class="empty">No jobs yet.</p>'}
     </section>
     <section class="block"><div class="block-head"><h2>Shift types</h2><button class="link" data-action="new-template">Add</button></div>
@@ -812,12 +812,45 @@ const rcRow = (c = {}) => `<div class="rc-row">
   <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
 </div>`;
 
+const PROFILES = [
+  { key: 'dominos', name: "Domino's delivery", sub: 'Per-drop mileage, far drops, TipJar, Rush / Late / Close rota' },
+  { key: 'delivery', name: 'Other delivery', sub: 'Any driving or riding job: drops, tips and mileage' },
+  { key: 'ubereats', name: 'Uber Eats', sub: 'Self-employed · pay per order · weekly payout', gig: true },
+  { key: 'deliveroo', name: 'Deliveroo', sub: 'Self-employed · pay per order · weekly invoice', gig: true },
+  { key: 'justeat', name: 'Just Eat', sub: 'Self-employed · pay per order · weekly payout', gig: true },
+  { key: '', name: 'Regular job', sub: 'Shop, café, warehouse… hours and pay only' },
+];
+// What each gig app does, so the job starts set up right. Payout days vary, so the user confirms their own.
+const GIG = {
+  ubereats: { name: 'Uber Eats', color: '#46a758', note: "Uber's earnings week runs Monday 4am to Monday 3:59am and is paid out automatically once a week. Set a payout day you've had." },
+  deliveroo: { name: 'Deliveroo', color: '#12a594', note: 'Deliveroo invoices weekly for Monday to Sunday orders. Boosts show on the invoice, not in the app, so use "Actually got" on the Pay tab to catch them.' },
+  justeat: { name: 'Just Eat', color: '#f76b15', note: 'Just Eat pays a Transit Pay per order, weekly to your bank. You keep all tips.' },
+};
+const profileOf = (key) => PROFILES.find((x) => x.key === key);
+const VEHICLES = [['car', 'Car'], ['moped', 'Moped'], ['bike', 'Bicycle'], ['foot', 'On foot']];
+const hasOdo = (job) => !['bike', 'foot'].includes(job?.vehicle);
+const isDeliveryPreset = (p) => p === 'delivery' || p === 'dominos' || !!GIG[p];
+
+// Next date (today or later) falling on a weekday, 0 = Sunday.
+function nextWeekday(wd) {
+  const d = new Date();
+  return dateKey(addDays(d, (wd - d.getDay() + 7) % 7));
+}
+
+function profilePicker() {
+  openSheet(`<p class="eyebrow">New job</p><h2>What kind of work?</h2>
+    ${PROFILES.map((x) => `<button class="profile-btn" data-action="new-job" data-preset="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}`);
+}
+
 function jobForm(job, preset, focus) {
-  const j = job || { name: preset === 'delivery' ? 'Delivery driver' : '', color: COLORS[state.jobs.length % COLORS.length], rate: '', delivery: preset === 'delivery', perDelivery: '', perMile: '', costPerMile: '', appTipLabel: preset === 'delivery' ? 'TipJar' : '' };
+  const dom = !job && preset === 'dominos';
+  const gig = job ? job.gig && GIG[job.profile] : !job && GIG[preset];
+  const del = isDeliveryPreset(preset);
+  const j = job || { name: dom ? "Domino's driver" : gig ? gig.name : del ? 'Delivery driver' : '', color: dom ? '#0090ff' : gig ? gig.color : COLORS[state.jobs.length % COLORS.length], rate: gig ? 0 : '', delivery: del, gig: !!gig, vehicle: 'car', perDelivery: '', perMile: '', costPerMile: '', appTipLabel: dom ? 'TipJar' : gig ? 'In-app tips' : del ? 'App tips' : '', profile: preset || '' };
   const pay = j.pay || {};
   const mode = (v) => (v && typeof v === 'object' ? 'own' : v || 'none');
   openSheet(`<p class="eyebrow">${job ? 'Edit job' : 'New job'}</p><h2>${esc(j.name || 'Your job')}</h2>
-    <form data-form="job" data-id="${job?.id || ''}">
+    <form data-form="job" data-id="${job?.id || ''}" data-preset="${job ? '' : esc(preset || '')}" data-gig="${j.gig ? 1 : ''}">
       ${field('Job name', `<input name="name" required value="${esc(j.name)}" placeholder="e.g. Delivery driver">`)}
       <div class="two">
         ${field('Hourly rate', moneyInput('rate', j.rate))}
@@ -825,12 +858,15 @@ function jobForm(job, preset, focus) {
       </div>
       <label class="toggle"><input type="checkbox" name="delivery" ${j.delivery ? 'checked' : ''}> I deliver in this job (track drops, tips & mileage)</label>
       <div data-delivery-only>
+        ${field('You deliver by', `<div class="seg">${VEHICLES.map(([v, l]) => `<label><input type="radio" name="vehicle" value="${v}" ${(j.vehicle || 'car') === v ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>`)}
+        ${gig ? `<p class="fine">${esc(gig.note)} You'll put in what the app says you earned when you finish each shift. Hourly and per-drop pay can stay at 0.</p>` : ''}
+        ${dom ? '<p class="fine">Per-drop rates vary by store and vehicle (e.g. car with or without a roof sign). Check your payslip or ask your manager.</p>' : ''}
         <div class="two">
           ${field('Paid per drop', moneyInput('perDelivery', j.perDelivery))}
           ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile))}
         </div>
         <div class="two">
-          ${field('Extra per far drop', moneyInput('farExtra', j.farExtra, 'optional'))}
+          ${j.gig ? '' : field('Extra per far drop', moneyInput('farExtra', j.farExtra, 'optional'))}
           ${field('App tips are called', `<input name="appTipLabel" value="${esc(j.appTipLabel || '')}" placeholder="e.g. TipJar">`)}
         </div>
         <div class="two">
@@ -845,10 +881,11 @@ function jobForm(job, preset, focus) {
 
       <h3 class="form-sec" id="pay-sec">Paydays</h3>
       ${field('Wages', `<select name="w_mode"><option value="none" ${pay.wage ? '' : 'selected'}>Don't track paydays</option><option value="own" ${pay.wage ? 'selected' : ''}>Track wage paydays</option></select>`)}
-      <div data-mode-for="w_mode">${scheduleEditor('w', pay.wage || (preset === 'delivery' ? { ...defaultSchedule(), every: 4 } : null))}</div>
+      <div data-mode-for="w_mode">${scheduleEditor('w', pay.wage || (gig ? { ...defaultSchedule(), every: 1, lag: preset === 'deliveroo' ? 4 : 2 } : dom ? { ...defaultSchedule(), every: 4, anchor: nextWeekday(1) } : del ? { ...defaultSchedule(), every: 4 } : null))}</div>
+      ${dom ? '<p class="fine">Set "a payday you know" to one of your real wage Mondays.</p>' : ''}
       <div data-delivery-only>
         ${field('Mileage pay (per-drop money)', `<select name="m_mode"><option value="wage" ${mode(pay.mileage) === 'wage' ? 'selected' : ''}>Paid with wages</option><option value="own" ${mode(pay.mileage) === 'own' ? 'selected' : ''}>Paid on its own schedule</option></select>`)}
-        <div data-mode-for="m_mode">${scheduleEditor('m', typeof pay.mileage === 'object' ? pay.mileage : { ...defaultSchedule(), every: 1, lag: 2 })}</div>
+        <div data-mode-for="m_mode">${scheduleEditor('m', typeof pay.mileage === 'object' ? pay.mileage : { ...defaultSchedule(), every: 1, lag: 2, anchor: dom ? nextWeekday(3) : '' })}</div>
         ${field('App tips', `<select name="t_mode"><option value="none" ${mode(pay.tips) === 'none' ? 'selected' : ''}>Paid out by the app / don't track</option><option value="wage" ${mode(pay.tips) === 'wage' ? 'selected' : ''}>Paid with wages</option><option value="mileage" ${mode(pay.tips) === 'mileage' ? 'selected' : ''}>Paid with mileage</option><option value="own" ${mode(pay.tips) === 'own' ? 'selected' : ''}>Own schedule</option></select>`)}
         <div data-mode-for="t_mode">${scheduleEditor('t', typeof pay.tips === 'object' ? pay.tips : { ...defaultSchedule(), every: 1 })}</div>
       </div>
@@ -857,7 +894,8 @@ function jobForm(job, preset, focus) {
     </form>`);
   const form = $sheetBody.querySelector('form');
   if (!job) form.w_mode.value = 'own';
-  if (!job && preset === 'delivery') form.m_mode.value = 'own';
+  if (!job && isDeliveryPreset(preset)) form.m_mode.value = gig ? 'wage' : 'own';
+  if (!job && gig) form.t_mode.value = 'wage';
   refreshSchedules(form);
   if (focus === 'pay') setTimeout(() => document.getElementById('pay-sec')?.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth' }), 260);
 }
@@ -924,6 +962,7 @@ function shiftForm(s, date, quick = false) {
         ${field(esc(tipLabel(job)), moneyInput('cardTips', d.cardTips || ''))}
       </div>
       ${farField(job, d)}
+      ${job?.gig ? field('Order pay from the app', moneyInput('fees', d.fees || '')) : ''}
       <div class="three">
         ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
         ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`)}
@@ -1001,11 +1040,12 @@ function wrapUpForm(s, undo) {
   openSheet(`<p class="eyebrow">Clocked out ${fmtTime(new Date(s.actualEnd))}</p><h2>Nice one. Last bits?</h2>
     <p class="muted">${fmtTime(new Date(s.actualStart))} – ${fmtTime(new Date(s.actualEnd))} · ${fmtHours(hrs)}</p>
     <form data-form="clockout" data-id="${s.id}">
+      ${job?.gig ? field('Order pay the app shows for this shift <small>not tips</small>', moneyInput('fees', d.fees || '')) : ''}
       ${job?.delivery ? `
         <div class="three">
-          ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}" placeholder="reading" autofocus>`)}
+          ${hasOdo(job) ? `${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}" placeholder="reading" autofocus>`)}
           ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
-          ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
+          ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}` : field(`${unit() === 'km' ? 'Km' : 'Miles'} covered`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}" autofocus>`)}
         </div>
         <div class="three">
           ${field('Drops', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count)}">`)}
@@ -1112,7 +1152,8 @@ function readDelivery(fd, prev = {}) {
   const opt = (k) => (fd.get(k) === '' || fd.get(k) === null ? undefined : num(fd.get(k)));
   const count = num(fd.get('count'));
   const far = Math.min(fd.has('far') ? num(fd.get('far')) : num(prev.far), count);
-  return { ...prev, far, count, cashTips: num(fd.get('cashTips')), cardTips: num(fd.get('cardTips')), odoStart: opt('odoStart'), odoEnd: opt('odoEnd'), miles: opt('miles') };
+  const fees = fd.has('fees') ? num(fd.get('fees')) : num(prev.fees) || undefined;
+  return { ...prev, far, count, fees, cashTips: num(fd.get('cashTips')), cardTips: num(fd.get('cardTips')), odoStart: opt('odoStart'), odoEnd: opt('odoEnd'), miles: opt('miles') };
 }
 
 const forms = {
@@ -1157,11 +1198,22 @@ const forms = {
     const data = {
       name: fd.get('name').trim(), rate: num(fd.get('rate')), color: fd.get('color') || COLORS[0], delivery,
       perDelivery: num(fd.get('perDelivery')), perMile: num(fd.get('perMile')), farExtra: num(fd.get('farExtra')), costPerMile: num(fd.get('costPerMile')),
-      appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay,
+      appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay, vehicle: fd.get('vehicle') || 'car', gig: form.dataset.gig === '1',
     };
+    const preset = form.dataset.preset;
     update((st) => {
       if (id) Object.assign(st.jobs.find((j) => j.id === id), data);
-      else st.jobs.push({ id: uid(), ...data });
+      else {
+        const nj = { id: uid(), profile: preset || '', ...data };
+        st.jobs.push(nj);
+        // Domino's rotas give a start time and R / L / Close: set those shift types up ready.
+        if (preset === 'dominos') {
+          for (const [ck, def] of Object.entries(FINISH_TYPES)) {
+            if (st.templates.some((t) => t.rotaCode === ck)) continue;
+            st.templates.push({ id: uid(), name: def.name, short: '', jobId: nj.id, icon: def.icon, color: def.color, allDay: false, off: false, reminder: '60', start: '17:00', end: def.end, breakMins: 0, rotaCode: ck });
+          }
+        }
+      }
     });
     closeSheet();
     toast(id ? 'Saved' : "Job added. Hit Start shift when you're on.");
@@ -1275,6 +1327,7 @@ const forms = {
 const actions = {
   go: (el) => go(el.dataset.view),
   'new-job': (el) => jobForm(null, el.dataset.preset),
+  'pick-profile': () => profilePicker(),
   'edit-job': (el) => jobForm(jobById(el.dataset.id), null, el.dataset.focus),
   'delete-job': (el) => {
     const id = el.dataset.id;
