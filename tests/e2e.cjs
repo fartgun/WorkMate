@@ -68,6 +68,7 @@ async function check(name, fn) {
       await p.click('text=Set up my delivery job');
       await p.fill('[name=rate]', '12.76');
       await p.fill('[name=perDelivery]', '1.80');
+      await p.fill('[name=farExtra]', '0.25');
       await p.click('[data-action=rc-add]');
       await p.fill('[name=rc_from]', '2027-01-12');
       await p.fill('[name=rc_perDelivery]', '1.30');
@@ -82,6 +83,7 @@ async function check(name, fn) {
       assert.equal(st.jobs[0].pay.wage.every, 4);
       assert.equal(st.jobs[0].pay.mileage.lag, 2);
       assert.equal(st.jobs[0].rateChanges[0].perDelivery, 1.3);
+      assert.equal(st.jobs[0].farExtra, 0.25);
       assert.equal(st.settings.name, 'Griffin');
     });
 
@@ -157,9 +159,31 @@ async function check(name, fn) {
       assert.equal(await p.textContent('#drop-count'), '6');
     });
 
-    await check('clock out after midnight: hours and wrapped summary', async () => {
+    await check('finish stops the clock first; "still on shift" undoes it', async () => {
+      await p.clock.setFixedTime(new Date('2026-12-18T00:30:00Z'));
+      await p.click('[data-action=clock-out]');
+      await p.waitForSelector('[data-form=clockout]');
+      let st = await state();
+      assert.equal(st.live, null, 'clock stopped as soon as Finish was tapped');
+      assert.ok(st.shifts.find((x) => x.date === '2026-12-17').actualEnd);
+      await p.click('[data-action=unfinish]');
+      st = await state();
+      assert.ok(st.live, 'back on shift');
+      assert.equal(st.shifts.find((x) => x.date === '2026-12-17').actualEnd, undefined);
+      await p.waitForSelector('.live');
+    });
+
+    await check('clock out after midnight, mileage and far drops asked afterwards', async () => {
       await p.clock.setFixedTime(new Date('2026-12-18T00:40:00Z'));
       await p.click('[data-action=clock-out]');
+      await p.waitForSelector('[data-form=clockout] [name=odoEnd]');
+      // Closing the app before filling it in leaves a reminder on the Today screen.
+      await p.reload();
+      await p.waitForSelector('[data-action=wrap-up]');
+      assert.equal((await state()).live, null);
+      await p.clock.setFixedTime(new Date('2026-12-18T01:05:00Z'));
+      await p.click('[data-action=wrap-up]');
+      await p.fill('[name=far]', '2');
       await p.fill('[name=odoEnd]', '52061');
       await submitSheet();
       await p.waitForSelector('.wrapped');
@@ -171,7 +195,11 @@ async function check(name, fn) {
       const hours = (new Date(s.actualEnd) - new Date(s.actualStart)) / 36e5;
       assert.equal(hours.toFixed(2), '8.20');
       assert.match(await p.textContent('.wrapped'), /8h 12m/);
+      assert.equal(s.delivery.far, 2);
+      assert.equal(s.delivery.odoEnd, 52061);
+      assert.equal(s.wrapPending, undefined);
       await p.click('.wrapped [data-action=close-sheet]');
+      assert.equal(await p.locator('[data-action=wrap-up]').count(), 0, 'reminder gone once filled in');
     });
 
     await check('calendar: paint a shift type on and off, day sheet, payday markers', async () => {
@@ -221,7 +249,7 @@ async function check(name, fn) {
       // Mileage paid 23 Dec covers Tue 15 – Mon 21: 15 + 12 + 6 drops at £1.80
       const text = await p.textContent('main');
       assert.match(text, /Mileage pay/);
-      assert.match(text, /£59\.40/, 'mileage for 15–21 Dec: 33 drops × £1.80 (TipJar paid by the app, so not included)');
+      assert.match(text, /£59\.90/, 'mileage for 15–21 Dec: 33 drops × £1.80 + 2 far × £0.25 (TipJar paid by the app, so not included)');
       assert.match(text, /£321\.55/, 'wages to 20 Dec: (4 + 6.5 + 6.5 + 8.2)h × £12.76');
       assert.ok(st.jobs[0].pay);
     });

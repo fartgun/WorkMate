@@ -217,6 +217,15 @@ function viewHome() {
     </button>`;
   }
 
+  const unwrapped = state.shifts.filter((x) => x.wrapPending && x.actualEnd).sort((a, b) => b.actualEnd.localeCompare(a.actualEnd))[0];
+  if (unwrapped && !live) {
+    html += `<button class="nudge" data-action="wrap-up" data-id="${unwrapped.id}">
+      ${icon('pen')}
+      <span class="grow"><b>Add your mileage</b><small>${fmtDate(parseKey(unwrapped.date))} · odometer${farOnFor(jobById(unwrapped.jobId)) ? ', far drops' : ''} and tips</small></span>
+      ${icon('arrow')}
+    </button>`;
+  }
+
   if (backupDue() && !live) {
     html += `<button class="nudge subtle" data-action="export-backup">${icon('coin')}<span class="grow"><b>${state.settings.lastBackup ? 'Time for a backup' : 'Back up your shifts'}</b><small>Save a copy to Google Drive in two taps</small></span>${icon('arrow')}</button>`;
   }
@@ -798,6 +807,7 @@ const rcRow = (c = {}) => `<div class="rc-row">
   ${field('From', `<input type="date" name="rc_from" value="${c.from || ''}">`)}
   ${field('Hourly', `<input type="number" inputmode="decimal" step="0.01" name="rc_rate" value="${c.rate ?? ''}" placeholder="same">`)}
   ${field('Per drop', `<input type="number" inputmode="decimal" step="0.01" name="rc_perDelivery" value="${c.perDelivery ?? ''}" placeholder="same">`)}
+  ${field('Far extra', `<input type="number" inputmode="decimal" step="0.01" name="rc_farExtra" value="${c.farExtra ?? ''}" placeholder="same">`)}
   ${field('Note', `<input name="rc_note" value="${esc(c.note || '')}" placeholder="e.g. Rhyl reopens">`, 'wide')}
   <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
 </div>`;
@@ -820,7 +830,10 @@ function jobForm(job, preset, focus) {
           ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile))}
         </div>
         <div class="two">
+          ${field('Extra per far drop', moneyInput('farExtra', j.farExtra, 'optional'))}
           ${field('App tips are called', `<input name="appTipLabel" value="${esc(j.appTipLabel || '')}" placeholder="e.g. TipJar">`)}
+        </div>
+        <div class="two">
           ${field(`Fuel cost per ${unit()}`, moneyInput('costPerMile', j.costPerMile, 'optional'))}
         </div>
       </div>
@@ -910,6 +923,7 @@ function shiftForm(s, date, quick = false) {
         ${field('Cash tips', moneyInput('cashTips', d.cashTips || ''))}
         ${field(esc(tipLabel(job)), moneyInput('cardTips', d.cardTips || ''))}
       </div>
+      ${farField(job, d)}
       <div class="three">
         ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
         ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`)}
@@ -961,29 +975,54 @@ function tipForm(dropId) {
     </form>`);
 }
 
-function clockOutForm() {
+// Finishing stops the clock straight away; mileage, far drops and the rest are asked for afterwards.
+function finishShift() {
   const s = liveShift();
+  if (!s) return;
+  const undo = { start: s.start, end: s.end, live: state.live };
+  const now = new Date();
+  update((st) => {
+    s.actualEnd = now.toISOString();
+    s.start = hhmm(new Date(s.actualStart));
+    s.end = hhmm(now);
+    st.live = null;
+    if (jobById(s.jobId)?.delivery) s.wrapPending = true;
+    learnFinish(st, s.templateId);
+  });
+  navigator.vibrate?.([20, 40, 20]);
+  wrapUpForm(s, undo);
+}
+
+function wrapUpForm(s, undo) {
   const job = jobById(s.jobId);
   const d = s.delivery || {};
-  openSheet(`<p class="eyebrow">Home time</p><h2>Finish shift</h2>
-    <p class="muted">Started ${fmtTime(new Date(s.actualStart))} · <span data-elapsed="${s.actualStart}"></span> on the clock</p>
-    <form data-form="clockout">
+  const hrs = (new Date(s.actualEnd) - new Date(s.actualStart)) / 36e5;
+  pendingUndo = undo;
+  openSheet(`<p class="eyebrow">Clocked out ${fmtTime(new Date(s.actualEnd))}</p><h2>Nice one. Last bits?</h2>
+    <p class="muted">${fmtTime(new Date(s.actualStart))} – ${fmtTime(new Date(s.actualEnd))} · ${fmtHours(hrs)}</p>
+    <form data-form="clockout" data-id="${s.id}">
       ${job?.delivery ? `
         <div class="three">
-          ${field('Drops', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count)}">`)}
-          ${field('Cash tips', moneyInput('cashTips', round2(num(d.cashTips))))}
-          ${field(esc(tipLabel(job)), moneyInput('cardTips', round2(num(d.cardTips))))}
+          ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}" placeholder="reading" autofocus>`)}
+          ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
+          ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
         </div>
         <div class="three">
-          ${field('Odo start', `<input name="odoStart" type="number" inputmode="decimal" value="${esc(d.odoStart ?? '')}">`)}
-          ${field('Odo end', `<input name="odoEnd" type="number" inputmode="decimal" value="${esc(d.odoEnd ?? '')}">`)}
-          ${field(`or ${unit()}`, `<input name="miles" type="number" inputmode="decimal" step="0.1" value="${esc(d.miles ?? '')}">`)}
-        </div>` : ''}
-      ${field('Unpaid break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(s.breakMins)}">`)}
-      <button class="btn stop block" type="submit">Finish & see my night</button>
+          ${field('Drops', `<input name="count" type="number" inputmode="numeric" min="0" value="${num(d.count)}">`)}
+          ${farOnFor(job) ? field(`Far drops <small>+${money(ratesOn(job, s.date).farExtra)}</small>`, `<input name="far" type="number" inputmode="numeric" min="0" value="${num(d.far) || ''}" placeholder="0">`) : ''}
+          ${field('Unpaid break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(s.breakMins) || ''}" placeholder="0">`)}
+        </div>
+        <div class="two">
+          ${field('Cash tips', moneyInput('cashTips', round2(num(d.cashTips))))}
+          ${field(esc(tipLabel(job)), moneyInput('cardTips', round2(num(d.cardTips))))}
+        </div>` : field('Unpaid break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(s.breakMins) || ''}" placeholder="0">`)}
+      <button class="btn primary block" type="submit">See my night</button>
+      ${undo ? '<button class="btn ghost block" type="button" data-action="unfinish">Oops, I\'m still on shift</button>' : ''}
     </form>`);
-  tick();
 }
+let pendingUndo = null;
+
+const farOnFor = (job) => !!job?.delivery && (num(job.farExtra) > 0 || (job.rateChanges || []).some((c) => num(c.farExtra) > 0));
 
 // Rota shifts only give a start time; learn each finish type's usual end from real clock-outs.
 function learnFinish(st, templateId) {
@@ -1064,9 +1103,16 @@ function confetti() {
   requestAnimationFrame(frame);
 }
 
+function farField(job, d) {
+  if (!job?.delivery || !(farOnFor(job) || num(d.far) > 0)) return '';
+  return `<div class="two">${field('Far drops (of those)', `<input name="far" type="number" inputmode="numeric" min="0" value="${num(d.far) || ''}" placeholder="0">`)}</div>`;
+}
+
 function readDelivery(fd, prev = {}) {
   const opt = (k) => (fd.get(k) === '' || fd.get(k) === null ? undefined : num(fd.get(k)));
-  return { ...prev, count: num(fd.get('count')), cashTips: num(fd.get('cashTips')), cardTips: num(fd.get('cardTips')), odoStart: opt('odoStart'), odoEnd: opt('odoEnd'), miles: opt('miles') };
+  const count = num(fd.get('count'));
+  const far = Math.min(fd.has('far') ? num(fd.get('far')) : num(prev.far), count);
+  return { ...prev, far, count, cashTips: num(fd.get('cashTips')), cardTips: num(fd.get('cardTips')), odoStart: opt('odoStart'), odoEnd: opt('odoEnd'), miles: opt('miles') };
 }
 
 const forms = {
@@ -1101,7 +1147,7 @@ const forms = {
     const id = form.dataset.id;
     const opt = (v) => (v === '' || v === null ? undefined : num(v));
     const froms = fd.getAll('rc_from');
-    const rateChanges = froms.map((from, i) => ({ from, rate: opt(fd.getAll('rc_rate')[i]), perDelivery: opt(fd.getAll('rc_perDelivery')[i]), note: fd.getAll('rc_note')[i]?.trim() || undefined })).filter((c) => c.from);
+    const rateChanges = froms.map((from, i) => ({ from, rate: opt(fd.getAll('rc_rate')[i]), perDelivery: opt(fd.getAll('rc_perDelivery')[i]), farExtra: opt(fd.getAll('rc_farExtra')[i]), note: fd.getAll('rc_note')[i]?.trim() || undefined })).filter((c) => c.from);
     const delivery = fd.get('delivery') === 'on';
     const pay = { wage: fd.get('w_mode') === 'own' ? readSchedule(fd, 'w') : null };
     if (delivery) {
@@ -1110,7 +1156,7 @@ const forms = {
     }
     const data = {
       name: fd.get('name').trim(), rate: num(fd.get('rate')), color: fd.get('color') || COLORS[0], delivery,
-      perDelivery: num(fd.get('perDelivery')), perMile: num(fd.get('perMile')), costPerMile: num(fd.get('costPerMile')),
+      perDelivery: num(fd.get('perDelivery')), perMile: num(fd.get('perMile')), farExtra: num(fd.get('farExtra')), costPerMile: num(fd.get('costPerMile')),
       appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay,
     };
     update((st) => {
@@ -1211,21 +1257,17 @@ const forms = {
     });
     closeSheet();
   },
-  clockout(fd) {
-    const s = liveShift();
+  clockout(fd, form) {
+    const s = shiftById(form.dataset.id);
+    if (!s) return closeSheet();
     const job = jobById(s.jobId);
-    const before = records(s.id);
-    update((st) => {
-      const now = new Date();
-      s.actualEnd = now.toISOString();
-      s.start = hhmm(new Date(s.actualStart));
-      s.end = hhmm(now);
+    pendingUndo = null;
+    update(() => {
+      delete s.wrapPending;
       s.breakMins = num(fd.get('breakMins'));
       if (job?.delivery) s.delivery = readDelivery(fd, s.delivery);
-      st.live = null;
-      learnFinish(st, s.templateId);
     });
-    wrapped(s, before);
+    wrapped(s, records(s.id));
   },
 };
 
@@ -1318,7 +1360,26 @@ const actions = {
     navigator.vibrate?.(30);
     toast('Clocked in. Drive safe.');
   },
-  'clock-out': () => clockOutForm(),
+  'clock-out': () => finishShift(),
+  'wrap-up': (el) => {
+    const s = shiftById(el.dataset.id);
+    if (s) wrapUpForm(s, null);
+  },
+  unfinish: () => {
+    const u = pendingUndo;
+    const s = u && shiftById(u.live?.shiftId);
+    if (!s) return closeSheet();
+    update((st) => {
+      delete s.actualEnd;
+      delete s.wrapPending;
+      s.start = u.start;
+      s.end = u.end;
+      st.live = u.live;
+    });
+    pendingUndo = null;
+    closeSheet();
+    toast('Back on the clock');
+  },
   drop: () => {
     let dropId, count;
     const s = liveShift();

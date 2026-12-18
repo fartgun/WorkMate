@@ -33,7 +33,7 @@ export function deliveryMiles(d) {
   return num(d.miles);
 }
 
-const RATE_KEYS = ['rate', 'perDelivery', 'perMile'];
+const RATE_KEYS = ['rate', 'perDelivery', 'perMile', 'farExtra'];
 const isSet = (v) => v !== undefined && v !== null && v !== '';
 
 /** A job's pay rates in force on a date: the base rates, overridden by any rate changes dated on or before it. */
@@ -46,7 +46,7 @@ export function ratesOn(job, date) {
 
 /** Money breakdown for one shift. */
 export function shiftPay(shift, job, now) {
-  if (shift.off) return { hours: 0, rate: 0, wage: 0, deliveries: 0, miles: 0, mileagePay: 0, cashTips: 0, cardTips: 0, tips: 0, fuelCost: 0, total: 0, net: 0 };
+  if (shift.off) return { hours: 0, rate: 0, wage: 0, deliveries: 0, farDrops: 0, miles: 0, mileagePay: 0, cashTips: 0, cardTips: 0, tips: 0, fuelCost: 0, total: 0, net: 0 };
   const hours = shiftHours(shift, now);
   const rates = ratesOn(job, shift.date);
   const rate = isSet(shift.rate) ? num(shift.rate) : rates.rate;
@@ -55,13 +55,15 @@ export function shiftPay(shift, job, now) {
   const isDelivery = !!job?.delivery;
   const deliveries = isDelivery ? num(d.count) : 0;
   const miles = isDelivery ? deliveryMiles(d) : 0;
-  const mileagePay = isDelivery ? deliveries * rates.perDelivery + miles * rates.perMile : 0;
+  // Far drops are counted within deliveries and earn the job's far-drop extra on top.
+  const farDrops = isDelivery ? Math.min(num(d.far), deliveries) : 0;
+  const mileagePay = isDelivery ? deliveries * rates.perDelivery + farDrops * rates.farExtra + miles * rates.perMile : 0;
   const cashTips = isDelivery ? num(d.cashTips) : 0;
   const cardTips = isDelivery ? num(d.cardTips) : 0;
   const tips = cashTips + cardTips + num(shift.otherTips);
   const fuelCost = isDelivery ? miles * num(job.costPerMile) : 0;
   const total = wage + mileagePay + tips;
-  return { hours, rate, wage, deliveries, miles, mileagePay, cashTips, cardTips, tips, fuelCost, total, net: total - fuelCost };
+  return { hours, rate, wage, deliveries, farDrops, miles, mileagePay, cashTips, cardTips, tips, fuelCost, total, net: total - fuelCost };
 }
 
 /** Has this shift happened (or is happening)? */

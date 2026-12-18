@@ -46,9 +46,9 @@ test('clock-in late evening, clock-out after midnight', () => {
 
 test('rate changes apply from their date', () => {
   const j = { ...job, rateChanges: [{ from: '2027-01-12', perDelivery: 1.3 }, { from: '2027-04-01', rate: 13.5 }] };
-  assert.deepEqual(ratesOn(j, '2027-01-11'), { rate: 12.76, perDelivery: 1.8, perMile: 0 });
-  assert.deepEqual(ratesOn(j, '2027-01-12'), { rate: 12.76, perDelivery: 1.3, perMile: 0 });
-  assert.deepEqual(ratesOn(j, '2027-05-01'), { rate: 13.5, perDelivery: 1.3, perMile: 0 });
+  assert.deepEqual(ratesOn(j, '2027-01-11'), { rate: 12.76, perDelivery: 1.8, perMile: 0, farExtra: 0 });
+  assert.deepEqual(ratesOn(j, '2027-01-12'), { rate: 12.76, perDelivery: 1.3, perMile: 0, farExtra: 0 });
+  assert.deepEqual(ratesOn(j, '2027-05-01'), { rate: 13.5, perDelivery: 1.3, perMile: 0, farExtra: 0 });
   const s = { date: '2027-01-12', start: '17:00', end: '21:00', breakMins: 0, delivery: { count: 10 } };
   assert.equal(shiftPay(s, j).mileagePay, 13);
 });
@@ -158,4 +158,14 @@ test('week start helper', () => {
   assert.equal(dateKey(startOfWeek(d('2026-12-17'), 1)), '2026-12-14');
   assert.equal(dateKey(startOfWeek(d('2026-12-14'), 1)), '2026-12-14');
   assert.equal(dateKey(startOfWeek(d('2026-12-17'), 0)), '2026-12-13');
+});
+
+test('far drops earn the extra on top, capped at the drop count, and follow rate changes', () => {
+  const j = { ...job, farExtra: 0.25, rateChanges: [{ from: '2027-01-01', farExtra: 0.3 }] };
+  const s = { date: '2026-12-18', start: '17:00', end: '21:00', breakMins: 0, delivery: { count: 10, far: 3 } };
+  assert.equal(shiftPay(s, j).mileagePay.toFixed(2), '18.75');
+  assert.equal(shiftPay(s, j).farDrops, 3);
+  assert.equal(shiftPay({ ...s, date: '2027-01-05' }, j).mileagePay.toFixed(2), '18.90');
+  assert.equal(shiftPay({ ...s, delivery: { count: 2, far: 5 } }, j).mileagePay.toFixed(2), '4.10');
+  assert.equal(shiftPay(s, job).mileagePay, 18, 'no far extra set: unchanged');
 });

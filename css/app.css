@@ -370,3 +370,6 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .safety { background: var(--surface); border-radius: 16px; padding: 4px 14px; }
 .safety p { display: flex; flex-direction: column; margin: 10px 0; }
 .safety small { color: var(--muted); font-size: .8rem; }
+
+.rc-row .wide { grid-column: 2 / -1; }
+.field span small { color: var(--gold); font-weight: 650; }
