@@ -47,6 +47,13 @@ function load() {
   }
 }
 
+// Jobs saved before work profiles existed have no profile. Back then the app was built for Domino's,
+// so a delivery job keeps its Domino's extras (far drops, rota links) and anything else is a regular job.
+function migrateJob(j) {
+  if (!j || typeof j !== 'object' || 'profile' in j) return j;
+  return { ...j, profile: j.delivery ? 'dominos' : '' };
+}
+
 export function migrate(data) {
   const d = defaults();
   const out = {
@@ -54,7 +61,7 @@ export function migrate(data) {
     ...data,
     version: SCHEMA,
     settings: { ...d.settings, ...(data?.settings || {}) },
-    jobs: Array.isArray(data?.jobs) ? data.jobs : [],
+    jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
     templates: Array.isArray(data?.templates) ? data.templates : [],
     shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) : [],
     received: data?.received && typeof data.received === 'object' ? data.received : {},
