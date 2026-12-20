@@ -410,6 +410,73 @@ async function check(name, fn) {
       assert.equal(s.delivery.count, 4);
     });
 
+    await check('other delivery on own moped: no Domino\'s extras, fuel cost worked out from mpg', async () => {
+      await tab('settings');
+      await p.click('[data-action=pick-profile]');
+      await p.click('.profile-btn[data-preset=delivery]');
+      assert.equal(await p.isVisible('[name=farExtra]'), false, 'far drops are Domino\'s only');
+      await p.check('[name=vehicle][value=moped]', { force: true });
+      assert.match(await p.getAttribute('[name=economy]', 'placeholder'), /100/, 'moped-sized mpg hint');
+      await p.fill('[name=name]', 'Pizza place');
+      await p.fill('[name=perDelivery]', '1.50');
+      await p.fill('[name=economy]', '100');
+      await p.fill('[name=fuelPrice]', '1.40');
+      assert.equal(await p.inputValue('[name=costPerMile]'), '0.064');
+      await submitSheet();
+      let st = await state();
+      const j = st.jobs.find((x) => x.name === 'Pizza place');
+      assert.equal(j.profile, 'delivery');
+      assert.equal(j.vehicle, 'moped');
+      assert.equal(j.costPerMile, 0.064);
+      assert.equal(j.economy, 100);
+      assert.equal(j.gig, false);
+
+      // Switch to a store moped: no fuel to pay. Then to Domino's: far drops and rota types appear.
+      await p.click(`[data-action=edit-job][data-id="${j.id}"]`);
+      await p.check('[name=vehicleOwner][value=work]', { force: true });
+      assert.equal(await p.isVisible('[name=costPerMile]'), false);
+      await p.selectOption('[name=profile]', 'dominos');
+      assert.equal(await p.isVisible('[name=farExtra]'), true);
+      await p.selectOption('[name=profile]', '');
+      assert.equal(await p.isChecked('[name=delivery]'), false, 'regular job stops delivery tracking');
+      await p.selectOption('[name=profile]', 'delivery');
+      await submitSheet();
+      st = await state();
+      assert.equal(st.jobs.find((x) => x.id === j.id).vehicleOwner, 'work');
+      assert.equal(st.jobs.find((x) => x.id === j.id).delivery, true);
+    });
+
+    await check('data saved before work profiles still loads, as a Domino\'s job', async () => {
+      const p4 = await newPage(await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' }));
+      await p4.goto(BASE);
+      const legacy = {
+        version: 2,
+        settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Griffin' },
+        jobs: [
+          { id: 'old', name: 'Delivery driver', color: '#0090ff', rate: 12.76, delivery: true, perDelivery: 1.3, perMile: 0, farExtra: 0.25, costPerMile: 0.1, appTipLabel: 'TipJar', rateChanges: [], pay: { wage: null } },
+          { id: 'shop', name: 'Shop', color: '#46a758', rate: 11, delivery: false, rateChanges: [], pay: { wage: null } },
+        ],
+        templates: [],
+        shifts: [
+          { id: 's1', jobId: 'old', date: '2026-12-10', start: '17:00', end: '23:00', breakMins: 0, delivery: { count: 12, far: 2, cashTips: 5, cardTips: 3, miles: 30 } },
+          { id: 's2', jobId: 'shop', date: '2026-12-11', start: '09:00', end: '17:00', breakMins: 30 },
+        ],
+        received: {},
+        live: null,
+      };
+      await p4.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), legacy);
+      await p4.reload();
+      await p4.waitForSelector('.page-head');
+      const st = await p4.evaluate(() => window.workmate.state());
+      assert.equal(st.shifts.length, 2);
+      assert.deepEqual(st.shifts, legacy.shifts, 'shifts untouched');
+      assert.equal(st.jobs.find((j) => j.id === 'old').profile, 'dominos');
+      assert.equal(st.jobs.find((j) => j.id === 'shop').profile, '');
+      await p4.click('.tabbar [data-view=settings]');
+      assert.match(await p4.textContent('[data-action=edit-job][data-id=old]'), /Domino's delivery/);
+      await p4.close();
+    });
+
     await check('light mode renders', async () => {
       await p.emulateMedia({ colorScheme: 'light' });
       await tab('home');

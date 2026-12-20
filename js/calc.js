@@ -44,6 +44,23 @@ export function ratesOn(job, date) {
   return r;
 }
 
+// No fuel to pay for on a bicycle or on foot, or when work provides the vehicle (e.g. a store moped).
+export const paysOwnFuel = (job) => !['bike', 'foot'].includes(job?.vehicle) && job?.vehicleOwner !== 'work';
+
+/**
+ * Fuel cost per mile/km from how far the vehicle goes on a fill and the pump price.
+ * km: economy in litres per 100 km, price per litre.
+ * miles + USD: US mpg, price per US gallon. Other miles (UK): imperial mpg, price per litre.
+ */
+export function fuelCostPerUnit(economy, price, { distanceUnit = 'mi', currency = 'GBP' } = {}) {
+  const e = num(economy);
+  const p = num(price);
+  if (!(e > 0) || !(p > 0)) return 0;
+  if (distanceUnit === 'km') return (p * e) / 100;
+  if (currency === 'USD') return p / e;
+  return (p * 4.54609) / e;
+}
+
 /** Money breakdown for one shift. */
 export function shiftPay(shift, job, now) {
   if (shift.off) return { hours: 0, rate: 0, wage: 0, deliveries: 0, farDrops: 0, miles: 0, mileagePay: 0, cashTips: 0, cardTips: 0, tips: 0, fuelCost: 0, total: 0, net: 0 };
@@ -63,7 +80,7 @@ export function shiftPay(shift, job, now) {
   const cashTips = isDelivery ? num(d.cashTips) : 0;
   const cardTips = isDelivery ? num(d.cardTips) : 0;
   const tips = cashTips + cardTips + num(shift.otherTips);
-  const fuelCost = isDelivery ? miles * num(job.costPerMile) : 0;
+  const fuelCost = isDelivery && paysOwnFuel(job) ? miles * num(job.costPerMile) : 0;
   const total = wage + mileagePay + tips;
   return { hours, rate, wage, deliveries, farDrops, miles, mileagePay, cashTips, cardTips, tips, fuelCost, total, net: total - fuelCost };
 }

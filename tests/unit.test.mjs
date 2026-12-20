@@ -1,7 +1,7 @@
 // Unit tests for the pay and time maths. Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles } from '../js/calc.js';
+import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles, fuelCostPerUnit } from '../js/calc.js';
 import { periodsBetween, payStreams, periodAmount } from '../js/pay.js';
 import { dateKey, parseKey, addDays, startOfWeek } from '../js/util.js';
 
@@ -176,6 +176,23 @@ test('gig order pay counts as the shift wage', () => {
   const p = shiftPay(s, gig);
   assert.equal(p.wage, 31.4);
   assert.equal(p.total.toFixed(2), '34.40');
+});
+
+test('fuel cost per mile from economy and pump price', () => {
+  assert.equal(fuelCostPerUnit(100, 1.4).toFixed(3), '0.064', 'UK moped: 100 mpg at £1.40 a litre');
+  assert.equal(fuelCostPerUnit(45, 1.4).toFixed(3), '0.141', 'UK car');
+  assert.equal(fuelCostPerUnit(80, 3.2, { distanceUnit: 'mi', currency: 'USD' }), 0.04, 'US gallons');
+  assert.equal(fuelCostPerUnit(2.5, 2, { distanceUnit: 'km', currency: 'EUR' }), 0.05, 'litres per 100 km');
+  assert.equal(fuelCostPerUnit('', 1.4), 0);
+});
+
+test('no fuel cost on a work-provided moped, a bicycle or on foot', () => {
+  const s = { date: '2026-12-14', start: '17:00', end: '23:00', breakMins: 0, delivery: { count: 10, miles: 40 } };
+  const moped = { ...job, vehicle: 'moped', costPerMile: 0.064 };
+  assert.equal(shiftPay(s, moped).fuelCost.toFixed(2), '2.56');
+  assert.equal(shiftPay(s, { ...moped, vehicleOwner: 'work' }).fuelCost, 0);
+  assert.equal(shiftPay(s, { ...moped, vehicle: 'bike' }).fuelCost, 0);
+  assert.equal(shiftPay(s, job).fuelCost, 6, 'old jobs with no vehicle set still count fuel');
 });
 
 test('live shift time comes from the clock-in time, not a running timer', () => {

@@ -13,6 +13,9 @@ No account, no server, no subscription: all data stays on your device.
 - Send shifts to your phone's calendar (.ics) with reminders, which your calendar turns into notifications
 
 **Delivery driving (switch on per job)**
+- Work profiles: Regular job, Other delivery, Domino's delivery (plus Uber Eats, Deliveroo, Just Eat). Far drops, rota links and TipJar only show for Domino's jobs
+- Car, moped, bicycle or on foot; your own vehicle or one provided by work (no fuel cost)
+- Fuel cost per mile worked out from mpg (or L/100 km) and the pump price
 - Live shift mode: clock in/out, running timer and earnings
 - Big **+1 Delivery** button, quick tip entry (cash / card), undo
 - Odometer start/end or distance driven; pay per delivery and/or per mile
