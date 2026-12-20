@@ -49,6 +49,7 @@ async function check(name, fn) {
     return p;
   };
   const ctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+  await ctx.route('https://accounts.google.com/**', (r) => r.abort()); // never talk to the real Google in tests
   const p = await newPage(ctx);
   await p.clock.install({ time: new Date('2026-12-17T15:00:00Z') });
   const state = () => p.evaluate(() => window.workmate.state());
@@ -354,11 +355,13 @@ async function check(name, fn) {
         st.shifts.push({ id: 'from-tab-2', jobId: st.jobs[0].id, date: '2027-01-05', start: '17:00', end: '21:00', breakMins: 0 });
         window.workmate.save();
       });
-      await p.waitForTimeout(200);
+      // Wait until the first copy has heard about it (and redrawn) before typing into it.
+      await p.waitForFunction(() => window.workmate.state().shifts.some((s) => s.id === 'from-tab-2'));
       // Now the first copy saves something unrelated
       await tab('settings');
       await p.fill('[data-key=weeklyGoal]', '300');
       await p.press('[data-key=weeklyGoal]', 'Tab');
+      await p.waitForFunction(() => JSON.parse(localStorage.getItem('workmate.v1')).settings.weeklyGoal === 300, null, { timeout: 3000 }).catch(() => {});
       const saved = JSON.parse(await p.evaluate(() => localStorage.getItem('workmate.v1')));
       assert.ok(saved.shifts.some((s) => s.id === 'from-tab-2'), 'shift added in the other copy survived');
       assert.equal(saved.settings.weeklyGoal, 300);
