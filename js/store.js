@@ -1,4 +1,8 @@
-// Persistent app state, kept in localStorage on this device.
+// Persistent app state, kept on this device.
+// The main copy lives in IndexedDB (database "workmate"), because that is the only storage the
+// notification buttons (which run in sw.js while the app is closed) can read and write.
+// A second copy is still written to localStorage, where all versions before December 2026 kept it,
+// so nobody's shifts are lost while phones move over. On load, the two copies are compared.
 // Safety nets:
 //  - unreadable saved data is set aside (never silently overwritten)
 //  - failed saves are reported instead of lost quietly
@@ -32,21 +36,124 @@ export function defaults() {
 
 export const problems = []; // messages for the UI to show once
 
-function load() {
+// ---------- main database (IndexedDB) ----------
+// sw.js opens the same database with the same layout; keep the two in step.
+//  - "data":  one record, key "state": { raw, lsFailed } (raw is the same JSON as localStorage)
+//  - "queue": notes left by notification buttons, applied by the app (see actions.js)
+const MAIN_DB = 'workmate';
+let mainDb = null;
+function openMain() {
+  mainDb ||= new Promise((resolve, reject) => {
+    const req = indexedDB.open(MAIN_DB, 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('data')) d.createObjectStore('data');
+      if (!d.objectStoreNames.contains('queue')) d.createObjectStore('queue', { autoIncrement: true });
+    };
+    req.onsuccess = () => {
+      req.result.onversionchange = () => { req.result.close(); mainDb = null; };
+      resolve(req.result);
+    };
+    req.onerror = () => reject(req.error);
+    req.onblocked = () => reject(new Error('Database blocked'));
+  }).catch((e) => { mainDb = null; throw e; });
+  return mainDb;
+}
+
+function mainTx(store, mode, fn) {
+  return openMain().then((d) => new Promise((resolve, reject) => {
+    const t = d.transaction(store, mode);
+    const req = fn(t.objectStore(store));
+    t.oncomplete = () => resolve(req?.result);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error || new Error('Aborted'));
+  }));
+}
+
+// Gives up after a short wait, so a stuck database can't leave the app on a blank screen.
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))]);
+
+async function readMain() {
+  try {
+    return (await withTimeout(mainTx('data', 'readonly', (s) => s.get('state')), 2500)) || null;
+  } catch (e) {
+    console.warn('Main database unavailable', e);
+    return null;
+  }
+}
+
+let writing = Promise.resolve();
+function writeMain(raw, lsFailed) {
+  // Writes are chained so they land in the order they were made.
+  writing = writing.then(() => mainTx('data', 'readwrite', (s) => s.put({ raw, lsFailed, at: new Date().toISOString() }, 'state'))).catch((e) => {
+    console.warn('Saving to the main database failed', e);
+    if (lsFailed) window.dispatchEvent(new CustomEvent('workmate:save-error', { detail: e }));
+  });
+  return writing;
+}
+
+// Takes all the notes left by notification buttons, and removes them in the same step, so two
+// open copies of the app can never both apply the same drop.
+export async function takeQueued() {
+  try {
+    const d = await openMain();
+    return await new Promise((resolve, reject) => {
+      const t = d.transaction('queue', 'readwrite');
+      const q = t.objectStore('queue');
+      const req = q.getAll();
+      req.onsuccess = () => { if (req.result.length) q.clear(); };
+      t.oncomplete = () => resolve(req.result || []);
+      t.onerror = () => reject(t.error);
+    });
+  } catch (e) {
+    console.warn('Reading notification actions failed', e);
+    return [];
+  }
+}
+
+const parse = (raw) => migrate(JSON.parse(raw));
+
+async function load() {
   let raw = null;
+  let local = null;
+  let localBad = false;
   try {
     raw = localStorage.getItem(KEY);
-    lastRaw = raw;
-    if (!raw) return defaults();
-    return migrate(JSON.parse(raw));
+    if (raw) local = parse(raw);
   } catch (e) {
     console.error('Failed to load data', e);
     if (raw) {
+      localBad = true;
       try { localStorage.setItem(`${KEY}.unreadable.${Date.now()}`, raw); } catch {}
-      problems.push("Your saved data couldn't be read, so it was set aside. Restore a safety copy or backup in You → Your data.");
     }
-    return defaults();
   }
+
+  const rec = await readMain();
+  let main = null;
+  try { if (rec?.raw) main = parse(rec.raw); } catch (e) { console.error('Main copy unreadable', e); }
+
+  // Which copy is newest? Every save writes localStorage first (instantly) and then the database,
+  // so localStorage is the newest unless it is missing, unreadable, or its last save failed
+  // (rec.lsFailed, e.g. the phone was out of space).
+  let pick = local;
+  let pickRaw = raw;
+  if (main && (!local || (rec.lsFailed && rec.raw !== raw))) {
+    pick = main;
+    pickRaw = rec.raw;
+  }
+  if (localBad) {
+    problems.push(main
+      ? "Part of your saved data couldn't be read, so it was set aside. Your second copy was fine and has been loaded. Check your latest shifts look right."
+      : "Your saved data couldn't be read, so it was set aside. Restore a safety copy or backup in You → Your data.");
+  }
+  lastRaw = raw;
+  if (!pick) return defaults();
+  // First run after the update (or a copy that fell behind): bring both copies in line.
+  if (pickRaw !== raw) {
+    try { localStorage.setItem(KEY, pickRaw); lastRaw = pickRaw; } catch {}
+  }
+  if (rec?.raw !== pickRaw) writeMain(pickRaw, false);
+  return pick;
 }
 
 // Jobs saved before work profiles existed have no profile. Back then the app was built for Domino's,
@@ -73,17 +180,26 @@ export function migrate(data) {
   return out;
 }
 
-export let state = load();
+export let state = await load();
+
+// Tells the service worker that the data changed, once the database has it, so the
+// "On shift" notification can be updated.
+const savedHooks = new Set();
+export const onSaved = (fn) => savedHooks.add(fn);
 
 export function save() {
+  const raw = JSON.stringify(state);
+  let lsFailed = false;
   try {
-    const raw = JSON.stringify(state);
     localStorage.setItem(KEY, raw);
     lastRaw = raw;
   } catch (e) {
     console.error('Save failed', e);
-    window.dispatchEvent(new CustomEvent('workmate:save-error', { detail: e }));
+    lsFailed = true;
   }
+  // If localStorage failed but the database worked, the data is still safe, so only warn
+  // when both fail (writeMain does that).
+  writeMain(raw, lsFailed).then(() => savedHooks.forEach((fn) => fn()));
   listeners.forEach((fn) => fn());
 }
 

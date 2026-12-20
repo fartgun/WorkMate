@@ -1,4 +1,6 @@
-import { state, update, save, onChange, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
+import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
+import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
+import { noticeSupported, noticeAllowed, askForNotice, refreshNotice } from './notify.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
@@ -676,6 +678,8 @@ function viewSettings() {
         ${field('Distance', `<select data-change="setting" data-key="distanceUnit"><option value="mi" ${st.distanceUnit === 'mi' ? 'selected' : ''}>Miles</option><option value="km" ${st.distanceUnit === 'km' ? 'selected' : ''}>Kilometres</option></select>`)}
       </div>
       ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
+      ${noticeSupported() ? `<label class="toggle"><input type="checkbox" data-change="shift-notice" ${st.shiftNotice !== false && noticeAllowed() ? 'checked' : ''}> "On shift" notification with +1 Delivery and Finish buttons</label>
+        ${Notification.permission === 'denied' ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
     </section>
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
       <button class="row" data-action="privacy"><span class="grow"><span class="title">Your privacy</span><span class="sub">Your shifts and pay stay on this phone. Nobody else sees them.</span></span><span class="chev">›</span></button>
@@ -1134,15 +1138,7 @@ function finishShift() {
   const s = liveShift();
   if (!s) return;
   const undo = { start: s.start, end: s.end, live: state.live };
-  const now = new Date();
-  update((st) => {
-    s.actualEnd = now.toISOString();
-    s.start = hhmm(new Date(s.actualStart));
-    s.end = hhmm(now);
-    st.live = null;
-    if (jobById(s.jobId)?.delivery) s.wrapPending = true;
-    learnFinish(st, s.templateId);
-  });
+  update((st) => finishLive(st, new Date()));
   navigator.vibrate?.([20, 40, 20]);
   wrapUpForm(s, undo);
 }
@@ -1178,30 +1174,6 @@ function wrapUpForm(s, undo) {
 let pendingUndo = null;
 
 const farOnFor = (job) => !!job?.delivery && isDominos(job) && (num(job.farExtra) > 0 || (job.rateChanges || []).some((c) => num(c.farExtra) > 0));
-
-// Rota shifts only give a start time; learn each finish type's usual end from real clock-outs.
-function learnFinish(st, templateId) {
-  const t = st.templates.find((x) => x.id === templateId);
-  if (!t?.rotaCode) return;
-  const ends = st.shifts
-    .filter((x) => x.templateId === t.id && x.actualEnd)
-    .sort((a, b) => b.actualEnd.localeCompare(a.actualEnd))
-    .slice(0, 8)
-    .map((x) => {
-      const d = new Date(x.actualEnd);
-      const m = d.getHours() * 60 + d.getMinutes();
-      return m < 12 * 60 ? m + 24 * 60 : m; // after midnight counts as late night
-    })
-    .sort((a, b) => a - b);
-  if (ends.length < 2) return;
-  const med = ends[Math.floor(ends.length / 2)] % (24 * 60);
-  const rounded = Math.round(med / 15) * 15;
-  const end = `${String(Math.floor(rounded / 60) % 24).padStart(2, '0')}:${String(rounded % 60).padStart(2, '0')}`;
-  if (end === t.end) return;
-  const old = t.end;
-  t.end = end;
-  st.shifts.forEach((x) => { if (x.templateId === t.id && !x.actualStart && x.end === old && !isWorked(x)) x.end = end; });
-}
 
 function wrapped(s, before) {
   $toast.classList.remove('show');
@@ -1525,11 +1497,15 @@ const actions = {
       }
       s.actualStart = now.toISOString();
       delete s.actualEnd;
-      if (jobById(s.jobId)?.delivery) s.delivery ||= { count: 0, cashTips: 0, cardTips: 0, drops: [] };
+      if (jobById(s.jobId)?.delivery) s.delivery ||= newDelivery();
       st.live = { shiftId: s.id };
     });
     navigator.vibrate?.(30);
     toast('Clocked in. Drive safe.');
+    // First clock-in on a phone that can show notification buttons: ask once, straight from the tap.
+    if (noticeSupported() && state.settings.shiftNotice === undefined && Notification.permission === 'default') {
+      askForNotice().then((ok) => update((st) => (st.settings.shiftNotice = ok)));
+    }
   },
   'clock-out': () => finishShift(),
   'wrap-up': (el) => {
@@ -1552,16 +1528,12 @@ const actions = {
     toast('Back on the clock');
   },
   drop: () => {
-    let dropId, count;
     const s = liveShift();
-    update(() => {
-      const d = (s.delivery ||= { count: 0, cashTips: 0, cardTips: 0, drops: [] });
-      d.drops ||= [];
-      dropId = uid();
-      d.drops.push({ id: dropId, at: new Date().toISOString(), tip: 0, tipType: '' });
-      d.count = num(d.count) + 1;
-      count = d.count;
-    });
+    if (!s) return;
+    let added;
+    update((st) => (added = addDrop(st)));
+    const dropId = added.drop.id;
+    const count = added.count;
     navigator.vibrate?.(25);
     const per = ratesOn(jobById(s.jobId), s.date).perDelivery;
     const btn = document.querySelector('.drop-btn');
@@ -1746,6 +1718,17 @@ document.addEventListener('change', (e) => {
       update((st) => (st.settings[k] = v));
       break;
     }
+    case 'shift-notice': {
+      if (!el.checked) {
+        update((st) => (st.settings.shiftNotice = false));
+        break;
+      }
+      askForNotice().then((ok) => {
+        update((st) => (st.settings.shiftNotice = ok));
+        if (!ok) toast('Notifications are blocked for WorkMate. Allow them in your phone settings first.');
+      });
+      break;
+    }
     case 'received': {
       const v = el.value === '' ? undefined : round2(num(el.value));
       update((st) => {
@@ -1814,10 +1797,52 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) return;
   render();
   driveBackupIfDue();
+  runQueue();
 });
+
+// ---------- notification buttons ----------
+// Drops and finishes tapped on the "On shift" notification are left as notes by sw.js.
+// Apply them with the same code as the app's own buttons.
+let queueRunning = null;
+function runQueue() {
+  queueRunning ||= takeQueued().then((notes) => {
+    if (!notes.length) return null;
+    let res;
+    update((st) => (res = applyQueued(st, notes)));
+    if (res.drops && !res.finished) toast(`${plural(res.drops, 'drop')} added from the notification`);
+    return res;
+  }).finally(() => (queueRunning = null));
+  return queueRunning;
+}
+
+// Opening the app from "Finished · tap to add mileage" shows the wrap-up straight away.
+function openWrapFromLink() {
+  const params = new URLSearchParams(location.search);
+  const id = params.get('wrap');
+  if (!id) return;
+  params.delete('wrap');
+  history.replaceState(null, '', location.pathname + (params.toString() ? `?${params}` : '') + location.hash);
+  wrapPendingShift(id);
+}
+function wrapPendingShift(id) {
+  const s = shiftById(id);
+  if (s?.wrapPending && s.actualEnd) wrapUpForm(s, null);
+}
+
+if ('BroadcastChannel' in window) {
+  new BroadcastChannel('workmate').addEventListener('message', (e) => {
+    if (e.data?.type === 'queued') runQueue();
+  });
+}
+navigator.serviceWorker?.addEventListener('message', (e) => {
+  if (e.data?.type === 'open-wrap') runQueue().then(() => wrapPendingShift(e.data.shiftId));
+});
+onSaved(refreshNotice);
 
 render(true);
 problems.forEach((m) => alert(m));
+runQueue().then(openWrapFromLink);
+refreshNotice();
 window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
 snapshot('Daily');
 if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});

@@ -58,6 +58,8 @@ Do the steps in order. Each step is useful on its own, so you can stop after any
 
 ## Step 1: move data where background code can reach it
 
+_Done in December 2026 (`js/store.js`, `js/actions.js`). The localStorage copy is still written as a fallback; it can be dropped once everyone has opened the new version._
+
 **Problem:** a notification button runs in the service worker (PWA) or in native code (Capacitor). Neither can read `localStorage`.
 
 **Change:**
@@ -70,6 +72,8 @@ Do the steps in order. Each step is useful on its own, so you can stop after any
 In Capacitor the same queue works, written through a native plugin (see the privacy section) instead of IndexedDB.
 
 ## Step 2: notification buttons on Android (PWA)
+
+_Done in December 2026 (`sw.js`, `js/notify.js`). The notification shows the drop count and start time, not money, because it is visible on the Lock Screen. It can be turned off in Settings._
 
 **What you'd see:** after **Clock in**, a notification "On shift · Domino's · 3 drops · £14.40" with buttons **+1 Delivery** and **Finish**.
 
