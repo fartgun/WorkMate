@@ -386,3 +386,5 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .seg span { display: inline-block; padding: 8px 13px; border-radius: 99px; border: 1px solid var(--line); background: var(--surface-2); font-weight: 600; font-size: .9rem; }
 .seg input:checked + span { background: var(--gold); border-color: var(--gold); color: var(--on-gold); }
 .seg input:focus-visible + span { outline: 2px solid var(--gold); outline-offset: 2px; }
+.plain-list { margin: 8px 0 16px; padding-left: 20px; display: grid; gap: 8px; }
+.plain-list li { line-height: 1.4; }
