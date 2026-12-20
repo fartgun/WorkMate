@@ -802,7 +802,11 @@ async function restoreData(data, label) {
 }
 
 // ---------- sheets / forms ----------
+// Closing waits for the slide-down before emptying the sheet. Opening another sheet in that
+// moment cancels the wait, otherwise it would wipe the new sheet.
+let sheetCloseTimer = null;
 function openSheet(html) {
+  clearTimeout(sheetCloseTimer);
   $sheetBody.innerHTML = html;
   $sheet.hidden = false;
   $sheet.querySelector('.sheet').scrollTop = 0;
@@ -810,7 +814,8 @@ function openSheet(html) {
 }
 function closeSheet() {
   $sheet.classList.remove('open');
-  setTimeout(() => {
+  clearTimeout(sheetCloseTimer);
+  sheetCloseTimer = setTimeout(() => {
     if ($sheet.classList.contains('open')) return;
     $sheet.hidden = true;
     $sheetBody.innerHTML = '';
