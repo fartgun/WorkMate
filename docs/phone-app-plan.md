@@ -115,7 +115,12 @@ In Capacitor the same queue works, written through a native plugin (see the priv
 | Save backups straight to a folder | No (share sheet) | No (share sheet) | Yes (`@capacitor/filesystem`) |
 | Instant updates without review | Yes | Yes | Web code can be updated live, native parts need a new build |
 
-**Background location / auto-mileage** is the biggest new feature, but also the most work. It's battery-heavy, Play and the App Store both review it closely, and it needs a clear reason shown to the person. A cheaper first version: record a GPS point only at clock-in, at each **+1 Delivery** and at finish, and add up the straight-line distances. That needs only "while using the app" permission. Treat full background tracking as a later, separate decision.
+**Background location / auto-mileage** is the biggest new feature, and the most work. Two ways to do it:
+
+- **Tap-based estimate:** save a GPS point at clock-in, at each **+1 Delivery** and at finish, and add up the straight-line distances. It needs only "while using the app" permission and also works in the PWA. But it reads low, and a forgotten **+1 Delivery** tap drops that whole leg, so it's only a rough guide.
+- **Full tracking (recommended for the Android app):** follow the route all shift with a foreground service, so the miles don't depend on remembering to tap. For Domino's drivers the extra battery cost is small, because the Domino's driver app already keeps location on all shift and Android shares location fixes between apps (to be confirmed by checking battery use on real shifts). The costs that remain: a second "using location" notification, the "Allow all the time" prompt (with Play's background-location declaration), and the build effort. WorkMate can't read the Domino's app's own tracking, because Android keeps each app's data private.
+- **Missed-drop nudge (comes free with full tracking):** the clock-in point is the store. If the driver stops for a minute or more away from the store, then heads back, and no drop was logged on that run, WorkMate asks "Looks like you did a drop at 21:14, add it?" This fixes forgotten taps for the drop count as well as the miles.
+- **Privacy:** keep the route only until the shift is wrapped up, then save just the distance (and the drop times).
 
 ## Keeping data private on the device
 
@@ -142,9 +147,9 @@ The rules stay the same as now: **no account, no server, no analytics, nothing l
 
 ## Open questions
 
-- Who will use it: only you (Android?), or other drivers too? This decides whether the stores are worth it.
-- Is auto-mileage wanted enough to justify background location?
-- Should the web version stay alongside the app (recommended, as the free option and for backups)?
+- Users so far: Griffin and one other driver (moped), both on Android, with more drivers at the same store to come. An Android-first build fits that, and the free hobbyist account (up to 20 devices) may be enough before using the Play Store.
+- Web version: keep it as the no-install way for new drivers to try WorkMate. Once someone moves to the app, show a banner in their web copy saying the data has moved, so shifts don't get split across two copies (they don't sync).
+- Full tracking or tap-based estimate first?
 
 ## Sources
 
