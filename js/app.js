@@ -3,6 +3,7 @@ import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deli
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName } from './exporters.js';
+import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup } from './drive.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
   fmtTime, fmtDate, fmtHours, fmtDuration, num, round2, weekdayNames, download, COLORS,
@@ -227,7 +228,9 @@ function viewHome() {
   }
 
   if (backupDue() && !live) {
-    html += `<button class="nudge subtle" data-action="export-backup">${icon('coin')}<span class="grow"><b>${state.settings.lastBackup ? 'Time for a backup' : 'Back up your shifts'}</b><small>Save a copy to Google Drive in two taps</small></span>${icon('arrow')}</button>`;
+    html += driveOn()
+      ? `<button class="nudge subtle" data-action="drive-backup">${icon('coin')}<span class="grow"><b>Tap to back up to Google Drive</b><small>${state.settings.drive.lastAt ? `Last saved ${fmtDate(new Date(state.settings.drive.lastAt))}` : 'Not saved there yet'}. Google needs a quick tap now and then.</small></span>${icon('arrow')}</button>`
+      : `<button class="nudge subtle" data-action="export-backup">${icon('coin')}<span class="grow"><b>${state.settings.lastBackup ? 'Time for a backup' : 'Back up your shifts'}</b><small>Save a copy to Google Drive in two taps</small></span>${icon('arrow')}</button>`;
   }
   html += live ? liveCard(live) : startCard();
 
@@ -264,7 +267,8 @@ function viewWelcome() {
       <p class="fine center">What kind of work is it?</p>
       ${PROFILES.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
     </form>
-    <button class="link center-link" data-action="import">Restore from a backup</button>
+    ${driveAvailable() ? '<button class="link center-link" data-action="drive-restore">Restore from Google Drive</button>' : ''}
+    <button class="link center-link" data-action="import">Restore from a backup file</button>
   </section>`;
 }
 
@@ -678,10 +682,15 @@ function viewSettings() {
       <div class="safety">
         <p><b>${ui.persisted ? '✓ Protected storage' : '• Normal storage'}</b><small>${ui.persisted ? "Your phone won't clear this to free up space." : 'Install the app to your home screen for protected storage.'}</small></p>
         <p><b>${st.lastBackup ? `✓ Backed up ${fmtDate(new Date(st.lastBackup))}` : '! Never backed up'}</b><small>A backup is a file you keep somewhere else, like Google Drive. It's what saves you if the phone is lost or Chrome's data is cleared.</small></p>
+        ${driveAvailable() ? driveStatus() : ''}
       </div>
-      <button class="btn primary block" data-action="export-backup">Back up now</button>
+      ${driveAvailable() ? (driveOn()
+        ? '<button class="btn primary block" data-action="drive-backup">Back up to Google Drive now</button><button class="btn block" data-action="drive-restore">Restore from Google Drive</button><button class="btn block" data-action="export-backup">Save a backup file</button>'
+        : '<button class="btn primary block" data-action="drive-connect">Back up automatically to Google Drive</button><button class="btn block" data-action="export-backup">Back up now (file)</button>')
+      : '<button class="btn primary block" data-action="export-backup">Back up now</button>'}
       <button class="btn block" data-action="safety-copies">Safety copies (last 14 days)</button>
-      <button class="btn block" data-action="import">Restore a backup</button>
+      <button class="btn block" data-action="import">Restore a backup file</button>
+      ${driveOn() ? '<button class="link center-link" data-action="drive-off">Stop Google Drive backups</button>' : ''}
       <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
       <button class="btn danger-ghost block" data-action="reset">Erase everything</button>
@@ -711,8 +720,81 @@ async function backupNow() {
 
 function backupDue() {
   if (state.shifts.filter((s) => isWorked(s)).length < 5) return false;
-  const last = state.settings.lastBackup;
-  return !last || Date.now() - new Date(last) > 14 * 864e5;
+  const last = driveOn() ? state.settings.drive.lastAt : state.settings.lastBackup;
+  return !last || Date.now() - new Date(last) > (driveOn() ? 3 : 14) * 864e5;
+}
+
+// After a shift, people not on Drive backups get a one-tap reminder if their last backup is over a day old.
+const backupStale = () => !state.settings.lastBackup || Date.now() - new Date(state.settings.lastBackup) > 864e5;
+
+// ---------- Google Drive backups ----------
+// Each driver's backups go to their own Google Drive. WorkMate can only save while it's open, so it
+// backs up when a shift is finished (a tap, so Google can show its sign-in window if it needs to)
+// and quietly whenever the app is opened while Google still trusts it (about an hour after a tap).
+const driveOn = () => driveAvailable() && !!state.settings.drive?.on;
+let driveBusy = false;
+
+function driveStatus() {
+  const d = state.settings.drive || {};
+  if (!d.on) return `<p><b>• Google Drive backups off</b><small>Turn on to save a copy to your own Google Drive after every shift. Only you can see it.</small></p>`;
+  if (d.problem) return `<p><b>! Google Drive backup didn't finish</b><small>${esc(d.problem)}</small></p>`;
+  return `<p><b>✓ Backing up to Google Drive</b><small>${d.lastAt ? `Last saved ${fmtDate(new Date(d.lastAt))} at ${fmtTime(new Date(d.lastAt))}` : 'Not saved yet'}, in the "WorkMate backups" folder in your Drive.</small></p>`;
+}
+
+// Call with tap: true only straight from a button press (nothing awaited before it).
+async function driveBackup({ tap = false, quiet = true } = {}) {
+  if (!driveOn() || driveBusy || !state.shifts.length) return false;
+  driveBusy = true;
+  try {
+    await getToken({ tap });
+    await uploadBackup(backupName(), backupJson());
+    const at = new Date().toISOString();
+    update((st) => {
+      st.settings.drive = { ...st.settings.drive, lastAt: at, problem: null };
+      st.settings.lastBackup = at;
+    });
+    if (!quiet) toast('Backed up to Google Drive');
+    return true;
+  } catch (e) {
+    if (!e.needsTap && !e.cancelled) update((st) => (st.settings.drive = { ...st.settings.drive, problem: e.message }));
+    if (!quiet && !e.cancelled) toast(e.message);
+    return false;
+  } finally {
+    driveBusy = false;
+  }
+}
+
+// Quiet backup when the app is opened: only if Google still trusts us and it's been a while.
+function driveBackupIfDue() {
+  const last = state.settings.drive?.lastAt;
+  if (driveOn() && navigator.onLine && (!last || Date.now() - new Date(last) > 6 * 36e5)) driveBackup();
+}
+
+function driveConnectSheet() {
+  loadGoogle().catch(() => {});
+  openSheet(`<p class="eyebrow">Automatic backups</p><h2>Back up to your Google Drive</h2>
+    <ul class="plain-list">
+      <li>After each shift, WorkMate saves a copy of your data to a <b>WorkMate backups</b> folder in <b>your own</b> Google Drive. It keeps the last 30 days.</li>
+      <li>WorkMate can only see the files it made. It can't see anything else in your Drive.</li>
+      <li>Nobody else gets a copy, including whoever made WorkMate. There's no WorkMate server.</li>
+      <li>Lose your phone? Install WorkMate on the new one and tap <b>Restore from Google Drive</b>.</li>
+      <li>Now and then Google shows a quick sign-in window when you finish a shift. That's it checking it's still you.</li>
+    </ul>
+    <button class="btn primary block" data-action="drive-go">Connect Google Drive</button>
+    <p class="fine">You can stop it any time in You → Your data. Your backups stay in your Drive until you delete them.</p>`);
+}
+
+async function restoreData(data, label) {
+  if (!Array.isArray(data?.shifts) || !Array.isArray(data?.jobs)) throw new Error('That is not a WorkMate backup');
+  if (state.shifts.length && !confirm(`Replace what's on this phone with ${label} (${plural(data.shifts.length, 'shift')})?`)) return false;
+  data = { ...data };
+  delete data.app;
+  delete data.exportedAt;
+  await snapshot('Before restoring a backup', true);
+  replaceAll(data);
+  go('home');
+  toast('Backup restored');
+  return true;
 }
 
 // ---------- sheets / forms ----------
@@ -1146,6 +1228,8 @@ function wrapped(s, before) {
     </ul>
     ${vs !== null && Math.abs(vs) >= 0.05 ? `<p class="vs ${vs > 0 ? 'up' : 'down'}">${vs > 0 ? '▲' : '▼'} ${money(Math.abs(vs))}/hr ${vs > 0 ? 'above' : 'below'} your usual</p>` : ''}
     <button class="btn primary block" data-action="close-sheet">Done</button>
+    ${!driveOn() && backupStale() ? `<button class="btn block" data-action="export-backup">Back up now</button>
+      <p class="fine center">${state.settings.lastBackup ? `Last backup ${fmtDate(new Date(state.settings.lastBackup))}` : 'Never backed up'}.${driveAvailable() ? ' <button class="link" data-action="drive-connect">Do it automatically instead</button>' : ''}</p>` : ''}
   </div>`);
   runCountUps();
   if (wins.length) confetti();
@@ -1351,6 +1435,7 @@ const forms = {
       s.breakMins = num(fd.get('breakMins'));
       if (job?.delivery) s.delivery = readDelivery(fd, s.delivery);
     });
+    driveBackup({ tap: true }).then((ok) => ok && toast('Backed up to Google Drive'));
     wrapped(s, records(s.id));
   },
 };
@@ -1536,12 +1621,56 @@ const actions = {
   'export-csv-all': () => download(`workmate-shifts-all-${todayKey()}.csv`, shiftsCsv(state.shifts), 'text/csv'),
   'export-ics': () => calendarSheet(),
   'export-backup': () => backupNow(),
+  'drive-connect': () => driveConnectSheet(),
+  'drive-go': async () => {
+    try {
+      if (!window.google?.accounts?.oauth2) await loadGoogle(); // not preloaded yet: the window may be blocked, tap again
+      await getToken({ tap: true, consent: true });
+    } catch (e) {
+      if (!e.cancelled) toast(e.message);
+      return;
+    }
+    update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null }));
+    closeSheet();
+    if (!(await driveBackup({ quiet: false })) && !state.shifts.length) toast('Connected. WorkMate will back up after your first shift.');
+  },
+  'drive-backup': () => driveBackup({ tap: true, quiet: false }),
+  'drive-off': () => {
+    if (!confirm('Stop backing up to Google Drive? Backups already in your Drive stay there.')) return;
+    forgetToken();
+    update((st) => (st.settings.drive = { ...st.settings.drive, on: false, problem: null }));
+    toast('Google Drive backups stopped');
+  },
+  'drive-restore': async () => {
+    try {
+      if (!window.google?.accounts?.oauth2) await loadGoogle();
+      await getToken({ tap: true });
+      const { files } = await listBackups();
+      openSheet(`<p class="eyebrow">Google Drive</p><h2>Pick a backup</h2>
+        ${files.length ? files.slice(0, 14).map((f, i) => `<button class="row" data-action="drive-restore-file" data-id="${esc(f.id)}"><span class="grow"><span class="title">${fmtDate(new Date(f.modifiedTime), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · ${fmtTime(new Date(f.modifiedTime))}</span><span class="sub">${i ? esc(f.name) : 'Newest'}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">No WorkMate backups in this Google account yet. Check you picked the same Google account as on your old phone.</p>'}`);
+    } catch (e) {
+      if (!e.cancelled) toast(e.message);
+    }
+  },
+  'drive-restore-file': async (el) => {
+    try {
+      const data = await downloadBackup(el.dataset.id);
+      if (await restoreData(data, 'this Google Drive backup')) {
+        // They use Drive, so keep backing up there on this phone.
+        update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null }));
+        closeSheet();
+      }
+    } catch (e) {
+      alert(`Couldn't restore: ${e.message}`);
+    }
+  },
   privacy: () => openSheet(`<p class="eyebrow">Your privacy</p><h2>Your data stays on your phone</h2>
     <div class="safety">
       <p><b>No account, no sign-up</b><small>Your shifts, pay, tips and miles are saved on this phone only.</small></p>
-      <p><b>Nobody else can see it</b><small>WorkMate has no server and sends nothing anywhere. Not the person who made it, not your employer, not anyone.</small></p>
+      <p><b>Nobody else can see it</b><small>WorkMate has no server. Not the person who made it, not your employer, not anyone.</small></p>
       <p><b>No tracking</b><small>No location, no ads, no analytics.</small></p>
       <p><b>It only leaves when you send it</b><small>Back up now, the CSV exports and Add shifts to phone calendar make a file and you pick where it goes.</small></p>
+      ${driveAvailable() ? `<p><b>Google Drive backups ${driveOn() ? 'are on' : 'are off unless you turn them on'}</b><small>When on, a copy goes to a WorkMate backups folder in your own Google Drive after each shift. WorkMate can only see the files it made there, and nobody else gets a copy.</small></p>` : ''}
       <p><b>The website only loads the app</b><small>Like any web page, the site WorkMate comes from sees that the app was opened. It never sees what you type.</small></p>
       <p><b>You're in control</b><small>Erase everything wipes it all. Clearing Chrome's data does too, so keep a backup. Use a screen lock, as anyone holding your unlocked phone can open the app.</small></p>
     </div>
@@ -1653,15 +1782,7 @@ document.getElementById('import-file').addEventListener('change', async (e) => {
   e.target.value = '';
   if (!file) return;
   try {
-    const data = JSON.parse(await file.text());
-    if (!Array.isArray(data.shifts) || !Array.isArray(data.jobs)) throw new Error('That file is not a WorkMate backup');
-    if (state.shifts.length && !confirm(`Replace what's on this phone with this backup (${plural(data.shifts.length, 'shift')})?`)) return;
-    delete data.app;
-    delete data.exportedAt;
-    await snapshot('Before restoring a backup', true);
-    replaceAll(data);
-    go('home');
-    toast('Backup restored');
+    await restoreData(JSON.parse(await file.text()), 'this backup');
   } catch (err) {
     alert(`Couldn't restore: ${err.message}`);
   }
@@ -1689,12 +1810,18 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$sheet.
   });
 })();
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden) render(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  render();
+  driveBackupIfDue();
+});
 
 render(true);
 problems.forEach((m) => alert(m));
 window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
 snapshot('Daily');
+if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});
+driveBackupIfDue();
 requestPersist().then((p) => {
   ui.persisted = p;
   if (ui.view === 'settings') render();

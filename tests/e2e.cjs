@@ -49,6 +49,7 @@ async function check(name, fn) {
     return p;
   };
   const ctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+  await ctx.route('https://accounts.google.com/**', (r) => r.abort()); // never talk to the real Google in tests
   const p = await newPage(ctx);
   await p.clock.install({ time: new Date('2026-12-17T15:00:00Z') });
   const state = () => p.evaluate(() => window.workmate.state());
@@ -354,11 +355,13 @@ async function check(name, fn) {
         st.shifts.push({ id: 'from-tab-2', jobId: st.jobs[0].id, date: '2027-01-05', start: '17:00', end: '21:00', breakMins: 0 });
         window.workmate.save();
       });
-      await p.waitForTimeout(200);
+      // Wait until the first copy has heard about it (and redrawn) before typing into it.
+      await p.waitForFunction(() => window.workmate.state().shifts.some((s) => s.id === 'from-tab-2'));
       // Now the first copy saves something unrelated
       await tab('settings');
       await p.fill('[data-key=weeklyGoal]', '300');
       await p.press('[data-key=weeklyGoal]', 'Tab');
+      await p.waitForFunction(() => JSON.parse(localStorage.getItem('workmate.v1')).settings.weeklyGoal === 300, null, { timeout: 3000 }).catch(() => {});
       const saved = JSON.parse(await p.evaluate(() => localStorage.getItem('workmate.v1')));
       assert.ok(saved.shifts.some((s) => s.id === 'from-tab-2'), 'shift added in the other copy survived');
       assert.equal(saved.settings.weeklyGoal, 300);
@@ -483,6 +486,137 @@ async function check(name, fn) {
       await p4.click('.tabbar [data-view=settings]');
       assert.match(await p4.textContent('[data-action=edit-job][data-id=old]'), /Domino's delivery/);
       await p4.close();
+    });
+
+    // Google Drive backups, against a pretend Google (no real account or network needed).
+    const drive = { files: {}, n: 0, gis: 0 };
+    const fakeGoogle = async (c) => {
+      await c.route('**/js/config.js', (r) => r.fulfill({ contentType: 'text/javascript', body: "export const GOOGLE_CLIENT_ID = 'test-client';" }));
+      await c.addInitScript(() => {
+        window.google = { accounts: { oauth2: {
+          initTokenClient: (cfg) => ({ requestAccessToken: () => { window.__gis = (window.__gis || 0) + 1; setTimeout(() => cfg.callback({ access_token: 'tok', expires_in: 3599, scope: cfg.scope })); } }),
+          revoke: (t, cb) => cb && cb(),
+        } } };
+      });
+      await c.route('https://www.googleapis.com/**', async (r) => {
+        const req = r.request();
+        const cors = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': '*' };
+        const json = (o, status = 200) => r.fulfill({ status, headers: { ...cors, 'Content-Type': 'application/json' }, body: JSON.stringify(o) });
+        if (req.method() === 'OPTIONS') return r.fulfill({ status: 204, headers: cors });
+        if (req.headers().authorization !== 'Bearer tok') return json({ error: 'auth' }, 401);
+        const url = new URL(req.url());
+        const id = url.pathname.split('/files/')[1];
+        const list = Object.values(drive.files);
+        if (req.method() === 'GET' && !id) {
+          const qy = url.searchParams.get('q');
+          const parent = /'([^']+)' in parents/.exec(qy)?.[1];
+          const files = qy.includes('google-apps.folder') ? list.filter((f) => f.folder) : list.filter((f) => f.parents?.includes(parent));
+          return json({ files: files.map(({ id, name, modifiedTime }) => ({ id, name, modifiedTime })) });
+        }
+        if (req.method() === 'GET') return r.fulfill({ headers: { ...cors, 'Content-Type': 'application/json' }, body: drive.files[id].body });
+        if (req.method() === 'DELETE') { delete drive.files[id]; return r.fulfill({ status: 204, headers: cors }); }
+        const raw = req.postData();
+        if (url.pathname === '/drive/v3/files') { const f = { id: `f${++drive.n}`, folder: true, ...JSON.parse(raw) }; drive.files[f.id] = f; return json({ id: f.id }); }
+        const parts = raw.split(/--workmate\w+(?:--)?\r?\n?/).filter((x) => x.trim()).map((x) => x.split('\r\n\r\n').slice(1).join('\r\n\r\n').replace(/\r\n$/, ''));
+        const f = id ? drive.files[id] : { id: `f${++drive.n}`, ...JSON.parse(parts[0]) };
+        Object.assign(f, { body: parts[1], modifiedTime: new Date().toISOString() });
+        drive.files[f.id] = f;
+        return json({ id: f.id });
+      });
+    };
+    const backups = () => Object.values(drive.files).filter((f) => !f.folder);
+    const dctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' });
+    await fakeGoogle(dctx);
+    const dp = await newPage(dctx);
+    await dp.clock.install({ time: new Date('2026-12-28T10:00:00Z') });
+    const dstate = () => dp.evaluate(() => window.workmate.state());
+
+    await check('after a shift, people not on Drive backups get a one-tap Back up button', async () => {
+      const mine = await state();
+      await dp.goto(BASE);
+      await dp.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), { ...mine, live: null, settings: { ...mine.settings, lastBackup: '2026-12-20T10:00:00Z' } });
+      await dp.reload();
+      await dp.click(`[data-action=clock-in][data-job="${mine.jobs[0].id}"]`);
+      await dp.clock.setFixedTime(new Date('2026-12-28T13:00:00Z'));
+      await dp.click('[data-action=clock-out]');
+      await dp.click('#sheet form button[type=submit]');
+      await dp.waitForSelector('.wrapped [data-action=export-backup]');
+      assert.ok(await dp.isVisible('.wrapped [data-action=drive-connect]'), 'offers automatic backups');
+      assert.equal(backups().length, 0);
+      await dp.click('.wrapped [data-action=close-sheet]');
+    });
+
+    await check('connecting Google Drive saves a backup straight away', async () => {
+      await dp.click('.tabbar [data-view=settings]');
+      await dp.click('[data-action=drive-connect]');
+      await dp.click('[data-action=drive-go]');
+      await dp.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
+      const files = backups();
+      assert.equal(files.length, 1);
+      assert.equal(files[0].name, 'workmate-backup-2026-12-28.json');
+      assert.equal(JSON.parse(files[0].body).shifts.length, (await dstate()).shifts.length);
+      assert.match(await dp.textContent('.safety'), /Backing up to Google Drive/);
+      assert.ok(!(await dp.evaluate(() => localStorage.getItem('workmate.v1'))).includes('"tok"'), 'Google pass is not in the saved data or backups');
+    });
+
+    await check('finishing a shift backs up to Drive, asking Google again once the pass has run out', async () => {
+      await dp.clock.setFixedTime(new Date('2026-12-29T17:00:00Z'));
+      await dp.reload();
+      const before = await dp.evaluate(() => window.__gis || 0);
+      await dp.click('.tabbar [data-view=home]');
+      await dp.click(`[data-action=clock-in][data-job="${(await dstate()).jobs[0].id}"]`);
+      await dp.clock.setFixedTime(new Date('2026-12-29T21:00:00Z'));
+      await dp.click('[data-action=clock-out]');
+      await dp.click('#sheet form button[type=submit]');
+      await dp.waitForSelector('.wrapped');
+      await dp.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-29'));
+      assert.equal(await dp.evaluate(() => window.__gis), before + 1, 'Google asked once, from the tap');
+      assert.ok(!(await dp.isVisible('.wrapped [data-action=export-backup]')), 'no manual backup button for Drive users');
+      const files = backups().map((f) => f.name).sort();
+      assert.deepEqual(files, ['workmate-backup-2026-12-28.json', 'workmate-backup-2026-12-29.json']);
+      const latest = JSON.parse(backups().find((f) => f.name.endsWith('29.json')).body);
+      assert.ok(latest.shifts.some((s) => s.actualEnd?.startsWith('2026-12-29')), 'tonight\'s shift is in the backup');
+    });
+
+    await check('only the newest 30 days are kept in Drive', async () => {
+      const folder = Object.values(drive.files).find((f) => f.folder).id;
+      for (let d = 1; d <= 35; d++) drive.files[`old${d}`] = { id: `old${d}`, name: `workmate-backup-2026-10-${String(d).padStart(2, '0')}.json`, parents: [folder], body: '{}' };
+      await dp.click('.wrapped [data-action=close-sheet]');
+      await dp.clock.setFixedTime(new Date('2026-12-30T09:00:00Z'));
+      await dp.click('.tabbar [data-view=settings]');
+      await dp.click('[data-action=drive-backup]');
+      await dp.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-30'));
+      const names = backups().map((f) => f.name).sort();
+      assert.equal(names.length, 30);
+      assert.equal(names.at(-1), 'workmate-backup-2026-12-30.json');
+      assert.ok(names.includes('workmate-backup-2026-12-28.json'));
+    });
+
+    await check('new phone: restore from Google Drive brings everything back', async () => {
+      const want = await dstate();
+      const nctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' });
+      await fakeGoogle(nctx);
+      const np = await newPage(nctx);
+      await np.clock.install({ time: new Date('2026-12-30T12:00:00Z') });
+      await np.goto(BASE);
+      await np.click('.welcome [data-action=drive-restore]');
+      await np.click('[data-action=drive-restore-file] >> nth=0');
+      await np.waitForSelector('.tabbar');
+      await np.waitForFunction(() => window.workmate.state().shifts.length > 0);
+      const got = await np.evaluate(() => window.workmate.state());
+      assert.equal(got.shifts.length, want.shifts.length);
+      assert.deepEqual(got.jobs, want.jobs);
+      assert.equal(got.settings.drive.on, true, 'keeps backing up on the new phone');
+      await nctx.close();
+    });
+
+    await check('stopping Drive backups', async () => {
+      await dp.click('[data-action=drive-off]');
+      const st = await dstate();
+      assert.equal(st.settings.drive.on, false);
+      assert.equal(await dp.evaluate(() => localStorage.getItem('workmate.driveToken')), null);
+      assert.ok(await dp.isVisible('[data-action=drive-connect]'));
+      await dctx.close();
     });
 
     await check('light mode renders', async () => {

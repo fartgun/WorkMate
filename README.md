@@ -35,7 +35,7 @@ No account, no server, no subscription: all data stays on your device.
 
 **Your data**
 - Stored in the browser on this device (localStorage)
-- Export/restore a JSON backup from Settings – do this regularly
+- Automatic backups to your own Google Drive, or export/restore a JSON backup from Settings
 
 ## Install on your phone
 
@@ -61,7 +61,8 @@ They also run on GitHub for every push.
 ## Keeping your data safe
 
 - Stored on the phone in the browser's storage, marked as *protected* when the app is installed.
-- **Back up now** (You tab) shares a backup file to Google Drive or anywhere else; the app reminds you every 2 weeks.
+- **Back up automatically to Google Drive** (You tab): after every shift a copy goes to a *WorkMate backups* folder in your own Drive. WorkMate can only see the files it made there. Needs a one-off setup by whoever hosts the app, see [docs/google-drive-setup.md](docs/google-drive-setup.md).
+- **Back up now** (You tab) shares a backup file to Google Drive or anywhere else. Without Drive backups on, the app offers it after a shift if your last backup is over a day old.
 - A daily safety copy is kept on the phone for 14 days, to roll back mistakes.
 - If two copies of the app are open (installed app and a Chrome tab) they stay in sync instead of overwriting each other.
 
@@ -76,6 +77,7 @@ Any static file server works, e.g. `python3 -m http.server` then open http://loc
 - `js/calc.js` – hours/pay calculations (pure functions)
 - `js/store.js` – saved data
 - `js/exporters.js` – CSV, calendar and backup exports
+- `js/drive.js`, `js/config.js` – Google Drive backups (switched on by the client ID in `config.js`)
 - `sw.js`, `manifest.webmanifest`, `icons/` – offline support and install
 
 ## Credits
