@@ -488,6 +488,37 @@ async function check(name, fn) {
       await p4.close();
     });
 
+    await check('shifts saved before this update move into the new database, and load from it if localStorage is lost', async () => {
+      const c = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' });
+      const p5 = await newPage(c);
+      await p5.goto(BASE);
+      const old = { version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1 }, jobs: [{ id: 'j', name: "Domino's", profile: 'dominos', delivery: true, rate: 12, perDelivery: 1.5, rateChanges: [], pay: { wage: null } }], templates: [], shifts: [{ id: 'k1', jobId: 'j', date: '2026-12-15', start: '17:00', end: '23:00', breakMins: 0, delivery: { count: 9, cashTips: 4, cardTips: 2 } }], received: {}, live: null };
+      await p5.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), old);
+      await p5.reload();
+      await p5.waitForSelector('.tabbar');
+      const readDb = () => p5.evaluate(() => new Promise((res, rej) => {
+        const r = indexedDB.open('workmate', 1);
+        r.onsuccess = () => { const g = r.result.transaction('data').objectStore('data').get('state'); g.onsuccess = () => { r.result.close(); res(g.result); }; g.onerror = rej; };
+        r.onerror = rej;
+      }));
+      await p5.waitForFunction(() => new Promise((res) => { const r = indexedDB.open('workmate', 1); r.onsuccess = () => { const g = r.result.transaction('data').objectStore('data').get('state'); g.onsuccess = () => { r.result.close(); res(!!g.result); }; }; }));
+      const rec = await readDb();
+      assert.deepEqual(JSON.parse(rec.raw).shifts, old.shifts, 'copied into the database unchanged');
+      // A change is saved to both copies.
+      await p5.evaluate(() => { window.workmate.state().settings.name = 'Sam'; window.workmate.save(); });
+      await p5.waitForFunction(() => new Promise((res) => { const r = indexedDB.open('workmate', 1); r.onsuccess = () => { const g = r.result.transaction('data').objectStore('data').get('state'); g.onsuccess = () => { r.result.close(); res(JSON.parse(g.result.raw).settings.name === 'Sam'); }; }; }));
+      assert.equal(JSON.parse(await p5.evaluate(() => localStorage.getItem('workmate.v1'))).settings.name, 'Sam');
+      // If the old copy disappears, the database copy is used and the old copy is put back.
+      await p5.evaluate(() => localStorage.removeItem('workmate.v1'));
+      await p5.reload();
+      await p5.waitForSelector('.tabbar');
+      const st = await p5.evaluate(() => window.workmate.state());
+      assert.deepEqual(st.shifts, old.shifts);
+      assert.equal(st.settings.name, 'Sam');
+      assert.ok(await p5.evaluate(() => localStorage.getItem('workmate.v1')), 'localStorage copy restored');
+      await c.close();
+    });
+
     // Google Drive backups, against a pretend Google (no real account or network needed).
     const drive = { files: {}, n: 0, gis: 0 };
     const fakeGoogle = async (c) => {
@@ -617,6 +648,88 @@ async function check(name, fn) {
       assert.equal(await dp.evaluate(() => localStorage.getItem('workmate.driveToken')), null);
       assert.ok(await dp.isVisible('[data-action=drive-connect]'));
       await dctx.close();
+    });
+
+    // "On shift" notification with +1 Delivery and Finish, using the real service worker.
+    await check('notification: shows on shift, +1 Delivery and Finish work from it, also with the app closed', async () => {
+      // The cut-down headless browser can't show notifications; the full one can.
+      const nb = await chromium.launch({ channel: 'chromium' });
+      try {
+        const c = await nb.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
+        await c.grantPermissions(['notifications'], { origin: BASE.replace(/\/$/, '') });
+        const np = await newPage(c);
+        await np.goto(BASE);
+        const now = new Date();
+        const start = new Date(now.getTime() - 2 * 36e5);
+        const day = `${start.getFullYear()}-${String(start.getMonth() + 1).padStart(2, '0')}-${String(start.getDate()).padStart(2, '0')}`;
+        const seed = { version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1 }, jobs: [{ id: 'j', name: "Domino's", profile: 'dominos', delivery: true, rate: 12, perDelivery: 1.5, rateChanges: [], pay: { wage: null } }], templates: [], shifts: [{ id: 'live1', jobId: 'j', date: day, start: '17:00', end: '23:00', breakMins: 0, actualStart: start.toISOString(), delivery: { count: 3, cashTips: 0, cardTips: 0, drops: [] } }], received: {}, live: { shiftId: 'live1' } };
+        await np.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), seed);
+        await np.reload();
+        await np.waitForSelector('.live');
+        await np.evaluate(() => navigator.serviceWorker.ready);
+        const notes = (tag) => np.evaluate(async (t) => (await (await navigator.serviceWorker.ready).getNotifications({ tag: t })).map((n) => ({ title: n.title, body: n.body, actions: n.actions.map((a) => a.title), data: n.data })), tag);
+        await np.evaluate(() => window.workmate.save()); // first save tells the service worker
+        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' })).length === 1);
+        let [n] = await notes('live-shift');
+        assert.equal(n.title, "On shift · Domino's");
+        assert.match(n.body, /^3 drops · since /);
+        assert.ok(!/£/.test(n.body), 'no money amounts on the Lock Screen');
+        assert.deepEqual(n.actions, ['+1 Delivery', 'Finish']);
+        const sw = c.serviceWorkers()[0] || (await c.waitForEvent('serviceworker'));
+        const press = (action, tag = 'live-shift') => sw.evaluate(async ([a, t]) => {
+          const [x] = await self.registration.getNotifications({ tag: t });
+          await handleNotice(a, x);
+        }, [action, tag]);
+
+        // +1 Delivery with the app open: counted straight away, notification updated.
+        await press('drop');
+        await np.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 4);
+        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' }))[0]?.body.startsWith('4 drops'));
+        assert.equal(await np.textContent('#drop-count'), '4');
+
+        // +1 Delivery twice with the app closed: added when it opens again.
+        const url = np.url();
+        await np.close();
+        await press('drop');
+        await press('drop');
+        [n] = await sw.evaluate(async () => (await self.registration.getNotifications({ tag: 'live-shift' })).map((x) => ({ body: x.body })));
+        assert.match(n.body, /^6 drops/, 'notification counts notes not yet applied');
+        let np2 = await newPage(c);
+        await np2.goto(url);
+        await np2.waitForSelector('.live');
+        await np2.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 6);
+        assert.equal(await np2.textContent('#drop-count'), '6');
+        await np2.close();
+
+        // Finish with the app closed: clock stops at the tap, "tap to add mileage" opens the wrap-up.
+        await press('finish');
+        const done = await sw.evaluate(async () => (await self.registration.getNotifications({ tag: 'shift-finished' })).map((x) => ({ title: x.title, body: x.body })));
+        assert.equal(done.length, 1);
+        assert.match(done[0].title, /^Finished /);
+        assert.equal(await sw.evaluate(async () => (await self.registration.getNotifications({ tag: 'live-shift' })).length), 0);
+        // A second Finish from an old notification does nothing.
+        await sw.evaluate(() => handleNotice('finish', { tag: 'live-shift', data: { shiftId: 'live1' }, close() {} }));
+        np2 = await newPage(c);
+        await np2.goto(BASE + '?wrap=live1');
+        await np2.waitForSelector('#sheet form[data-form=clockout]');
+        assert.equal(new URL(np2.url()).search, '', 'link tidied up');
+        const st = await np2.evaluate(() => window.workmate.state());
+        assert.equal(st.live, null);
+        assert.equal(st.shifts[0].wrapPending, true);
+        assert.equal(st.shifts[0].delivery.count, 6);
+        assert.ok(Math.abs(new Date(st.shifts[0].actualEnd) - Date.now()) < 60e3);
+        await np2.click('#sheet form[data-form=clockout] button[type=submit]');
+        await np2.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'shift-finished' })).length === 0);
+        // Turned off in Settings: no notification on the next shift.
+        await np2.keyboard.press('Escape'); // close the shift summary
+        await np2.click('.tabbar [data-view=settings]');
+        const toggle = np2.locator('[data-change=shift-notice]');
+        assert.ok(await toggle.isChecked());
+        await toggle.uncheck();
+        assert.equal((await np2.evaluate(() => window.workmate.state())).settings.shiftNotice, false);
+      } finally {
+        await nb.close();
+      }
     });
 
     await check('light mode renders', async () => {

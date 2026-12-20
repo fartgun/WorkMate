@@ -201,3 +201,64 @@ test('live shift time comes from the clock-in time, not a running timer', () => 
   assert.equal(shiftHours(s, new Date('2026-12-17T19:43:00Z')), 3.25);
   assert.equal(shiftTimes(s, new Date('2026-12-17T19:43:00Z')).end.toISOString(), '2026-12-17T19:43:00.000Z');
 });
+
+// ---------- notification buttons: notes applied when the app opens ----------
+import { addDrop, finishLive, applyQueued } from '../js/actions.js';
+
+const liveState = () => ({
+  jobs: [{ id: 'j', delivery: true }],
+  templates: [],
+  shifts: [{ id: 's1', jobId: 'j', date: '2026-12-20', start: '17:00', end: '23:00', breakMins: 0, actualStart: '2026-12-20T17:00:00.000Z', delivery: { count: 2, cashTips: 0, cardTips: 0, drops: [{ id: 'a', at: '2026-12-20T17:30:00.000Z' }, { id: 'b', at: '2026-12-20T18:30:00.000Z' }] } }],
+  live: { shiftId: 's1' },
+});
+
+test('drops tapped on the notification while the app was closed are added in time order', () => {
+  const st = liveState();
+  const r = applyQueued(st, [
+    { type: 'drop', at: '2026-12-20T18:00:00.000Z', shiftId: 's1', id: 'n1' },
+    { type: 'drop', at: '2026-12-20T19:00:00.000Z', shiftId: 's1', id: 'n2' },
+  ]);
+  assert.equal(r.drops, 2);
+  const d = st.shifts[0].delivery;
+  assert.equal(d.count, 4);
+  assert.deepEqual(d.drops.map((x) => x.id), ['a', 'n1', 'b', 'n2']);
+});
+
+test('finish from the notification stops the clock at the time it was tapped', () => {
+  const st = liveState();
+  const r = applyQueued(st, [{ type: 'drop', at: '2026-12-20T19:00:00.000Z', shiftId: 's1' }, { type: 'finish', at: '2026-12-20T22:47:00.000Z', shiftId: 's1' }]);
+  const s = st.shifts[0];
+  assert.equal(r.finished, s);
+  assert.equal(st.live, null);
+  assert.equal(s.actualEnd, '2026-12-20T22:47:00.000Z');
+  assert.equal(s.end, new Date('2026-12-20T22:47:00.000Z').toTimeString().slice(0, 5));
+  assert.equal(s.wrapPending, true);
+  assert.equal(s.delivery.count, 3);
+});
+
+test('a second finish, or taps on an old shift\'s notification, change nothing', () => {
+  const st = liveState();
+  applyQueued(st, [{ type: 'finish', at: '2026-12-20T22:00:00.000Z', shiftId: 's1' }]);
+  const before = JSON.stringify(st);
+  const r = applyQueued(st, [
+    { type: 'finish', at: '2026-12-20T23:00:00.000Z', shiftId: 's1' },
+    { type: 'drop', at: '2026-12-20T23:05:00.000Z', shiftId: 's1' },
+  ]);
+  assert.equal(JSON.stringify(st), before);
+  assert.deepEqual(r, { drops: 0, finished: null });
+  // A drop after finishing in the same batch is ignored too.
+  const st2 = liveState();
+  applyQueued(st2, [{ type: 'finish', at: '2026-12-20T22:00:00.000Z', shiftId: 's1' }, { type: 'drop', at: '2026-12-20T22:01:00.000Z', shiftId: 's1' }]);
+  assert.equal(st2.shifts[0].delivery.count, 2);
+  // Notes for a different shift than the live one are ignored.
+  const st3 = liveState();
+  assert.deepEqual(applyQueued(st3, [{ type: 'drop', at: '2026-12-20T19:00:00.000Z', shiftId: 'old' }]), { drops: 0, finished: null });
+  assert.equal(st3.shifts[0].delivery.count, 2);
+});
+
+test('finish can never end a shift before it started', () => {
+  const st = liveState();
+  finishLive(st, new Date('2026-12-20T16:00:00.000Z'));
+  assert.equal(st.shifts[0].actualEnd, '2026-12-20T17:00:00.000Z');
+  assert.equal(addDrop(st), null, 'no drop once off shift');
+});
