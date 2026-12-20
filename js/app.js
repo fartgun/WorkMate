@@ -674,6 +674,7 @@ function viewSettings() {
       ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
     </section>
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
+      <button class="row" data-action="privacy"><span class="grow"><span class="title">Your privacy</span><span class="sub">Your shifts and pay stay on this phone. Nobody else sees them.</span></span><span class="chev">›</span></button>
       <div class="safety">
         <p><b>${ui.persisted ? '✓ Protected storage' : '• Normal storage'}</b><small>${ui.persisted ? "Your phone won't clear this to free up space." : 'Install the app to your home screen for protected storage.'}</small></p>
         <p><b>${st.lastBackup ? `✓ Backed up ${fmtDate(new Date(st.lastBackup))}` : '! Never backed up'}</b><small>A backup is a file you keep somewhere else, like Google Drive. It's what saves you if the phone is lost or Chrome's data is cleared.</small></p>
@@ -1535,6 +1536,16 @@ const actions = {
   'export-csv-all': () => download(`workmate-shifts-all-${todayKey()}.csv`, shiftsCsv(state.shifts), 'text/csv'),
   'export-ics': () => calendarSheet(),
   'export-backup': () => backupNow(),
+  privacy: () => openSheet(`<p class="eyebrow">Your privacy</p><h2>Your data stays on your phone</h2>
+    <div class="safety">
+      <p><b>No account, no sign-up</b><small>Your shifts, pay, tips and miles are saved on this phone only.</small></p>
+      <p><b>Nobody else can see it</b><small>WorkMate has no server and sends nothing anywhere. Not the person who made it, not your employer, not anyone.</small></p>
+      <p><b>No tracking</b><small>No location, no ads, no analytics.</small></p>
+      <p><b>It only leaves when you send it</b><small>Back up now, the CSV exports and Add shifts to phone calendar make a file and you pick where it goes.</small></p>
+      <p><b>The website only loads the app</b><small>Like any web page, the site WorkMate comes from sees that the app was opened. It never sees what you type.</small></p>
+      <p><b>You're in control</b><small>Erase everything wipes it all. Clearing Chrome's data does too, so keep a backup. Use a screen lock, as anyone holding your unlocked phone can open the app.</small></p>
+    </div>
+    <p class="fine">Want to check? It works with flight mode on, and the code is public on GitHub (fartgun/WorkMate).</p>`),
   'safety-copies': async () => {
     const list = await listSnapshots();
     openSheet(`<p class="eyebrow">Undo button</p><h2>Safety copies</h2>
