@@ -194,3 +194,10 @@ test('no fuel cost on a work-provided moped, a bicycle or on foot', () => {
   assert.equal(shiftPay(s, { ...moped, vehicle: 'bike' }).fuelCost, 0);
   assert.equal(shiftPay(s, job).fuelCost, 6, 'old jobs with no vehicle set still count fuel');
 });
+
+test('live shift time comes from the clock-in time, not a running timer', () => {
+  const s = { date: '2026-12-17', start: '16:30', end: '22:00', breakMins: 0, actualStart: '2026-12-17T16:28:00Z' };
+  // e.g. the app was closed at 17:00 and reopened at 19:43: still 3h 15m worked
+  assert.equal(shiftHours(s, new Date('2026-12-17T19:43:00Z')), 3.25);
+  assert.equal(shiftTimes(s, new Date('2026-12-17T19:43:00Z')).end.toISOString(), '2026-12-17T19:43:00.000Z');
+});

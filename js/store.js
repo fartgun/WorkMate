@@ -8,6 +8,7 @@
 const KEY = 'workmate.v1';
 const listeners = new Set();
 const SCHEMA = 2;
+let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
   const lang = (navigator.language || 'en-US').toUpperCase();
@@ -35,6 +36,7 @@ function load() {
   let raw = null;
   try {
     raw = localStorage.getItem(KEY);
+    lastRaw = raw;
     if (!raw) return defaults();
     return migrate(JSON.parse(raw));
   } catch (e) {
@@ -75,7 +77,9 @@ export let state = load();
 
 export function save() {
   try {
-    localStorage.setItem(KEY, JSON.stringify(state));
+    const raw = JSON.stringify(state);
+    localStorage.setItem(KEY, raw);
+    lastRaw = raw;
   } catch (e) {
     console.error('Save failed', e);
     window.dispatchEvent(new CustomEvent('workmate:save-error', { detail: e }));
@@ -102,9 +106,31 @@ window.addEventListener('storage', (e) => {
   if (e.key !== KEY || !e.newValue) return;
   try {
     state = migrate(JSON.parse(e.newValue));
+    lastRaw = e.newValue;
     listeners.forEach((fn) => fn());
   } catch {}
 });
+
+// Phones freeze or suspend the app in the background (and browsers keep paused pages in the
+// back/forward cache). A paused copy misses the 'storage' events above, so when it comes back it
+// could still hold old data, e.g. no live shift, and its next save would wipe the shift that another
+// copy started. So whenever the app comes back to the front, take what is saved before doing anything.
+export function resync() {
+  let raw;
+  try { raw = localStorage.getItem(KEY); } catch { return false; }
+  if (!raw || raw === lastRaw) return false;
+  try {
+    state = migrate(JSON.parse(raw));
+    lastRaw = raw;
+  } catch {
+    return false;
+  }
+  listeners.forEach((fn) => fn());
+  return true;
+}
+window.addEventListener('pageshow', (e) => { if (e.persisted) resync(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) resync(); });
+window.addEventListener('focus', () => resync());
 
 export const jobById = (id) => state.jobs.find((j) => j.id === id);
 export const templateById = (id) => state.templates.find((t) => t.id === id);

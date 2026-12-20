@@ -162,6 +162,40 @@ async function check(name, fn) {
       assert.equal(await p.textContent('#drop-count'), '6');
     });
 
+    await check('app killed mid-shift and reopened hours later: time and drops carry on', async () => {
+      // Nothing keeps running while the app is closed; the timer comes from the saved clock-in time.
+      await p.goto('about:blank');
+      await p.clock.setFixedTime(new Date('2026-12-17T19:43:00Z'));
+      await p.goto(BASE);
+      await p.waitForSelector('.live');
+      assert.equal(await p.textContent('.live .timer'), '3:15:00');
+      assert.equal(await p.textContent('#drop-count'), '6');
+      assert.match(await p.textContent('.live-since'), /16:28/);
+    });
+
+    await check('a paused copy coming back takes the saved data before saving over it', async () => {
+      // Simulate another copy saving while this one was frozen in the background (no storage event).
+      await p.evaluate(() => {
+        const st = JSON.parse(localStorage.getItem('workmate.v1'));
+        st.shifts.push({ id: 'saved-while-paused', jobId: st.jobs[0].id, date: '2027-06-01', start: '17:00', end: '21:00', breakMins: 0 });
+        localStorage.setItem('workmate.v1', JSON.stringify(st));
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await p.click('.drop-btn');
+      let saved = JSON.parse(await p.evaluate(() => localStorage.getItem('workmate.v1')));
+      assert.ok(saved.shifts.some((s) => s.id === 'saved-while-paused'), 'other copy\'s change kept');
+      assert.ok(saved.live, 'still on shift');
+      assert.equal(saved.shifts.find((s) => s.id === saved.live.shiftId).delivery.count, 7);
+      await p.click('[data-action=undo-drop]');
+      await p.evaluate(() => {
+        const st = window.workmate.state();
+        st.shifts = st.shifts.filter((s) => s.id !== 'saved-while-paused');
+        window.workmate.save();
+      });
+      saved = JSON.parse(await p.evaluate(() => localStorage.getItem('workmate.v1')));
+      assert.equal(saved.shifts.find((s) => s.id === saved.live.shiftId).delivery.count, 6);
+    });
+
     await check('finish stops the clock first; "still on shift" undoes it', async () => {
       await p.clock.setFixedTime(new Date('2026-12-18T00:30:00Z'));
       await p.click('[data-action=clock-out]');
