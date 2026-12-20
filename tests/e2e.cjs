@@ -326,6 +326,14 @@ async function check(name, fn) {
       assert.equal(strip(after), strip(before));
     });
 
+    await check('privacy explainer opens from settings', async () => {
+      await tab('settings');
+      await p.click('[data-action=privacy]');
+      await p.waitForSelector('#sheet h2:has-text("Your data stays on your phone")');
+      await p.click('.sheet-close');
+      await p.waitForSelector('#sheet', { state: 'hidden' });
+    });
+
     await check('safety copies exist and can be restored', async () => {
       await tab('settings');
       await p.click('[data-action=safety-copies]');
