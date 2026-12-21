@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
+import android.widget.RemoteViews;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import java.text.DateFormat;
@@ -175,9 +176,10 @@ final class ShiftNotice {
 
         // Amounts are left off on purpose: notifications show on the Lock Screen.
         String text = (delivery ? drops + (drops == 1 ? " drop" : " drops") + " · " : "") + "since " + time(c, started);
+        String title = "On shift" + (job.isEmpty() ? "" : " · " + job);
         NotificationCompat.Builder b = new NotificationCompat.Builder(c, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_workmate)
-            .setContentTitle("On shift" + (job.isEmpty() ? "" : " · " + job))
+            .setContentTitle(title)
             .setContentText(text)
             .setWhen(started)
             .setShowWhen(true)
@@ -189,7 +191,18 @@ final class ShiftNotice {
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openApp(c, null, 10));
-        if (delivery) b.addAction(0, "+1 Delivery", button(c, ACTION_DROP, shiftId, 11));
+        if (delivery) {
+            b.addAction(0, "+1 Delivery", button(c, ACTION_DROP, shiftId, 11));
+            // Folded up, Android hides the buttons, so the folded view has its own +1 button.
+            RemoteViews small = new RemoteViews(c.getPackageName(), R.layout.notice_collapsed);
+            small.setTextViewText(R.id.notice_title, title);
+            small.setTextViewText(R.id.notice_text, text);
+            small.setOnClickPendingIntent(R.id.notice_drop, button(c, ACTION_DROP, shiftId, 13));
+            RemoteViews big = new RemoteViews(c.getPackageName(), R.layout.notice_expanded);
+            big.setTextViewText(R.id.notice_title, title);
+            big.setTextViewText(R.id.notice_text, text);
+            b.setStyle(new NotificationCompat.DecoratedCustomViewStyle()).setCustomContentView(small).setCustomBigContentView(big);
+        }
         b.addAction(0, delivery ? "Finish" : "Finish shift", button(c, ACTION_FINISH, shiftId, 12));
         if (Build.VERSION.SDK_INT >= 31) b.setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
         try {
