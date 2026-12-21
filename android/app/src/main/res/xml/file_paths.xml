@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Only the files WorkMate makes to share (backups, CSV, calendar) can be handed to another app. -->
+<!-- Only files WorkMate makes to share (backups, CSV, calendar) and a downloaded update can be handed to another app. -->
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="share" path="share/" />
+    <cache-path name="update" path="update/" />
 </paths>

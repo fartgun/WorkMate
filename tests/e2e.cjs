@@ -831,11 +831,14 @@ async function check(name, fn) {
             if (method === 'askNotice') return { granted: (fake.granted = true) };
             if (method === 'takeQueued') { const notes = fake.queue; fake.queue = []; return { notes }; }
             if (method === 'takeLaunchWrap') { const shiftId = fake.wrap; fake.wrap = null; return { shiftId }; }
+            if (method === 'appInfo') return { versionCode: 3, versionName: '1.0.2' };
             return {};
           },
           nativeCallback: (plugin, method, opts, cb) => { fake.listeners[opts.eventName] = cb; return 'cb'; },
         };
       });
+      let published = { versionCode: 3, versionName: '1.0.2', apk: 'https://raw.githubusercontent.com/fartgun/WorkMate/main/app/WorkMate.apk', notes: [] };
+      await ctxA.route('https://raw.githubusercontent.com/**', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify(published), headers: { 'Access-Control-Allow-Origin': '*' } }));
       const pa = await newPage(ctxA);
       await pa.clock.install({ time: new Date('2026-12-28T18:00:00Z') });
       const calls = (m) => pa.evaluate((m) => window.__android.calls.filter((c) => c.method === m).map((c) => c.opts), m);
@@ -895,6 +898,21 @@ async function check(name, fn) {
       assert.ok((await st()).settings.lastBackup, 'marked as backed up');
       await pa.click('[data-action=export-csv-all]');
       await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'shareFile' && c.opts.mime === 'text/csv'));
+
+      // Updates: up to date, then a new version is published and "Check for updates" finds it.
+      assert.match(await pa.textContent('#main'), /WorkMate 1\.0\.2/);
+      assert.equal(await pa.isVisible('text=Get the Android app'), false, 'no download link inside the app');
+      await pa.click('[data-action=check-update]');
+      await pa.waitForSelector('.toast:has-text("newest version")');
+      published = { ...published, versionCode: 4, versionName: '1.0.3', notes: ['Check for updates in the app'] };
+      await pa.click('[data-action=check-update]');
+      await pa.waitForSelector('#sheet [data-action=install-update]');
+      assert.match(await pa.textContent('#sheet-body'), /WorkMate 1\.0\.3[\s\S]*Check for updates in the app/);
+      await pa.click('[data-action=install-update]');
+      await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'installUpdate'));
+      assert.equal((await calls('installUpdate'))[0].url, published.apk);
+      await pa.click('.tabbar [data-view=home]');
+      await pa.waitForSelector('.nudge[data-action=update-sheet]:has-text("WorkMate 1.0.3 is ready")');
       await ctxA.close();
     });
 

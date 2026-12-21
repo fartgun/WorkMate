@@ -394,3 +394,4 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .seg input:focus-visible + span { outline: 2px solid var(--gold); outline-offset: 2px; }
 .plain-list { margin: 8px 0 16px; padding-left: 20px; display: grid; gap: 8px; }
 .plain-list li { line-height: 1.4; }
+a.btn { text-decoration: none; color: inherit; }

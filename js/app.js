@@ -6,6 +6,7 @@ import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deli
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
+import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
 import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
 import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup } from './drive.js';
 import {
@@ -229,6 +230,11 @@ function viewHome() {
       <span class="grow"><b>Add your mileage</b><small>${fmtDate(parseKey(unwrapped.date))} · distance${farOnFor(jobById(unwrapped.jobId)) ? ', far drops' : ''} and tips</small></span>
       ${icon('arrow')}
     </button>`;
+  }
+
+  const upd = updateReady();
+  if (upd && !live) {
+    html += `<button class="nudge subtle" data-action="update-sheet">${icon('arrow')}<span class="grow"><b>WorkMate ${esc(upd.versionName)} is ready</b><small>Tap to see what's new and update</small></span>${icon('arrow')}</button>`;
   }
 
   if (backupDue() && !live) {
@@ -658,6 +664,40 @@ function viewStats() {
     </section>`;
 }
 
+// ---------- APP UPDATES ----------
+const onAndroidWeb = () => !isNative && /Android/i.test(navigator.userAgent);
+
+function appSection() {
+  if (onAndroidWeb()) {
+    return `<section class="block"><div class="block-head"><h2>Android app</h2></div>
+      <p class="fine">The app version adds a shift notification with a +1 Drop button you can tap without opening WorkMate. Your data doesn't move over by itself: tap <b>Back up now</b> below first, then <b>Restore from a backup file</b> in the app.</p>
+      <a class="btn block" href="${APK_URL}" download="WorkMate.apk">Get the Android app</a>
+    </section>`;
+  }
+  if (!isNative) return '';
+  const v = appVersion();
+  const upd = updateReady();
+  return `<section class="block"><div class="block-head"><h2>App</h2></div>
+    <p class="fine">WorkMate ${v ? esc(v.versionName) : ''}${upd ? ` · <b>${esc(upd.versionName)} is ready</b>` : ''}</p>
+    ${upd ? '<button class="btn primary block" data-action="update-sheet">See what\'s new and update</button>' : '<button class="btn block" data-action="check-update">Check for updates</button>'}
+  </section>`;
+}
+
+function updateSheet() {
+  const upd = updateReady();
+  if (!upd) return;
+  const notes = Array.isArray(upd.notes) ? upd.notes : [];
+  openSheet(`<p class="eyebrow">Update</p><h2>WorkMate ${esc(upd.versionName)}</h2>
+    ${notes.length ? `<ul class="steps">${notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+    <p class="fine">Your shifts and settings stay as they are.${state.live ? " You're on shift: it's safe to update, your shift keeps running." : ''} Android will ask you to confirm the install.</p>
+    <button class="btn primary block" data-action="install-update">Update now</button>`);
+}
+
+function checkForUpdateQuietly() {
+  if (!isNative) return;
+  checkForUpdate().then((u) => { if (u && ['home', 'settings'].includes(ui.view)) render(); }).catch(() => {});
+}
+
 // ---------- MILEAGE TAX RELIEF ----------
 // UK employees using their own vehicle can claim tax back on HMRC's approved rate per business mile,
 // minus what work pays towards mileage (see js/tax.js). Shown for UK settings only.
@@ -737,6 +777,7 @@ function viewSettings() {
       ${noticeSupported() ? `<label class="toggle"><input type="checkbox" data-change="shift-notice" ${st.shiftNotice !== false && noticeAllowed() ? 'checked' : ''}> "On shift" notification with +1 Delivery and Finish buttons</label>
         ${!noticeAllowed() && !noticeUnasked() ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
     </section>
+    ${appSection()}
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
       <button class="row" data-action="privacy"><span class="grow"><span class="title">Your privacy</span><span class="sub">Your shifts and pay stay on this phone. Nobody else sees them.</span></span><span class="chev">›</span></button>
       <div class="safety">
@@ -1659,6 +1700,30 @@ const actions = {
   'cal-today': () => { ui.calMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1); render(); },
   paint: (el) => { ui.paint = ui.paint === el.dataset.id ? null : el.dataset.id; render(); },
   day: (el) => (ui.paint ? togglePaint(el.dataset.date) : openDay(el.dataset.date)),
+  'check-update': async (el) => {
+    el.disabled = true;
+    try {
+      const u = await checkForUpdate({ force: true });
+      if (u) updateSheet();
+      else toast("You've got the newest version");
+    } catch (e) {
+      toast(e.message);
+    }
+    render();
+  },
+  'update-sheet': () => updateSheet(),
+  'install-update': async (el) => {
+    el.disabled = true;
+    el.textContent = 'Downloading…';
+    try {
+      await installUpdate();
+      closeSheet();
+    } catch (e) {
+      toast(e.message || "Couldn't update");
+      el.disabled = false;
+      el.textContent = 'Update now';
+    }
+  },
   'mileage-tax': (el) => mileageTaxSheet(num(el.dataset.year)),
   'mileage-log': (el) => {
     const y = num(el.dataset.year);
@@ -1890,6 +1955,7 @@ document.addEventListener('visibilitychange', () => {
   render();
   driveBackupIfDue();
   runQueue();
+  checkForUpdateQuietly();
   // Notifications may have been switched on or off in the phone's settings meanwhile.
   if (isNative) loadNoticeState().then(() => { refreshNotice(state); if (ui.view === 'settings') render(); });
 });
@@ -1955,6 +2021,7 @@ runQueue().then(openWrapFromLink).then(async () => {
   if (id) wrapPendingShift(id);
 });
 loadNoticeState().then(() => refreshNotice(state));
+checkForUpdateQuietly();
 window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
 snapshot('Daily');
 if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});

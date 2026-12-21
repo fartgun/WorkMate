@@ -18,3 +18,5 @@ export const nativeUpdateNotice = (live, wrapPending) => call('updateNotice', { 
 export const nativeTakeQueued = async () => (await call('takeQueued'))?.notes || [];
 export const nativeTakeLaunchWrap = async () => (await call('takeLaunchWrap'))?.shiftId || null;
 export const nativeShareFile = (name, text, mime, title) => call('shareFile', { name, text, mime, title });
+export const nativeAppInfo = () => call('appInfo');
+export const nativeInstallUpdate = (url) => call('installUpdate', { url });
