@@ -1,6 +1,7 @@
 import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
-import { noticeSupported, noticeAllowed, askForNotice, refreshNotice } from './notify.js';
+import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
+import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
@@ -267,7 +268,7 @@ function viewWelcome() {
     <form data-form="welcome">
       ${field('What should I call you?', `<input name="name" placeholder="Your name" autocomplete="given-name" value="${esc(state.settings.name || '')}">`)}
       <p class="fine center">What kind of work is it?</p>
-      ${PROFILES.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
+      ${OFFERED.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
     </form>
     ${driveAvailable() ? '<button class="link center-link" data-action="drive-restore">Restore from Google Drive</button>' : ''}
     <button class="link center-link" data-action="import">Restore from a backup file</button>
@@ -679,7 +680,7 @@ function viewSettings() {
       </div>
       ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
       ${noticeSupported() ? `<label class="toggle"><input type="checkbox" data-change="shift-notice" ${st.shiftNotice !== false && noticeAllowed() ? 'checked' : ''}> "On shift" notification with +1 Delivery and Finish buttons</label>
-        ${Notification.permission === 'denied' ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
+        ${!noticeAllowed() && !noticeUnasked() ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
     </section>
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
       <button class="row" data-action="privacy"><span class="grow"><span class="title">Your privacy</span><span class="sub">Your shifts and pay stay on this phone. Nobody else sees them.</span></span><span class="chev">›</span></button>
@@ -706,6 +707,16 @@ async function backupNow() {
   const json = backupJson();
   const name = backupName();
   const mark = () => update((st) => (st.settings.lastBackup = new Date().toISOString()));
+  if (isNative) {
+    // Android's share menu: save it to Drive or Files, or send it to yourself.
+    try {
+      await nativeShareFile(name, json, 'application/json', 'Save your WorkMate backup');
+      mark();
+    } catch (e) {
+      alert(e.message || "Couldn't make the backup file");
+    }
+    return;
+  }
   try {
     const file = new File([json], name, { type: 'application/json' });
     if (navigator.canShare?.({ files: [file] })) {
@@ -912,14 +923,17 @@ const rcRow = (c = {}) => `<div class="rc-row">
   <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
 </div>`;
 
+// For now WorkMate is for Domino's drivers (Griffin, Dec 2026), so the other delivery kinds are
+// hidden from the pickers. Jobs already saved with them keep working and keep their kind.
 const PROFILES = [
   { key: 'dominos', name: "Domino's delivery", sub: 'Per-drop mileage, far drops, TipJar, Rush / Late / Close rota' },
-  { key: 'delivery', name: 'Other delivery', sub: 'Any driving or riding job: drops, tips and mileage' },
-  { key: 'ubereats', name: 'Uber Eats', sub: 'Self-employed · pay per order · weekly payout', gig: true },
-  { key: 'deliveroo', name: 'Deliveroo', sub: 'Self-employed · pay per order · weekly invoice', gig: true },
-  { key: 'justeat', name: 'Just Eat', sub: 'Self-employed · pay per order · weekly payout', gig: true },
+  { key: 'delivery', name: 'Other delivery', sub: 'Any driving or riding job: drops, tips and mileage', hidden: true },
+  { key: 'ubereats', name: 'Uber Eats', sub: 'Self-employed · pay per order · weekly payout', gig: true, hidden: true },
+  { key: 'deliveroo', name: 'Deliveroo', sub: 'Self-employed · pay per order · weekly invoice', gig: true, hidden: true },
+  { key: 'justeat', name: 'Just Eat', sub: 'Self-employed · pay per order · weekly payout', gig: true, hidden: true },
   { key: '', name: 'Regular job', sub: 'Shop, café, warehouse… hours and pay only' },
 ];
+const OFFERED = PROFILES.filter((x) => !x.hidden);
 // What each gig app does, so the job starts set up right. Payout days vary, so the user confirms their own.
 const GIG = {
   ubereats: { name: 'Uber Eats', color: '#46a758', note: "Uber's earnings week runs Monday 4am to Monday 3:59am and is paid out automatically once a week. Set a payout day you've had." },
@@ -950,7 +964,7 @@ function nextWeekday(wd) {
 
 function profilePicker() {
   openSheet(`<p class="eyebrow">New job</p><h2>What kind of work?</h2>
-    ${PROFILES.map((x) => `<button class="profile-btn" data-action="new-job" data-preset="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}`);
+    ${OFFERED.map((x) => `<button class="profile-btn" data-action="new-job" data-preset="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}`);
 }
 
 function jobForm(job, preset, focus) {
@@ -963,7 +977,7 @@ function jobForm(job, preset, focus) {
   const mode = (v) => (v && typeof v === 'object' ? 'own' : v || 'none');
   openSheet(`<p class="eyebrow">${job ? 'Edit job' : 'New job'}</p><h2>${esc(j.name || 'Your job')}</h2>
     <form data-form="job" data-id="${job?.id || ''}">
-      ${field('Kind of work', `<select name="profile">${PROFILES.map((x) => `<option value="${x.key}" ${(j.profile ?? '') === x.key ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`)}
+      ${field('Kind of work', `<select name="profile">${PROFILES.filter((x) => !x.hidden || x.key === (j.profile ?? '')).map((x) => `<option value="${x.key}" ${(j.profile ?? '') === x.key ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`)}
       ${field('Job name', `<input name="name" required value="${esc(j.name)}" placeholder="e.g. Delivery driver">`)}
       <div class="two">
         ${field('Hourly rate', moneyInput('rate', j.rate))}
@@ -1508,7 +1522,7 @@ const actions = {
     navigator.vibrate?.(30);
     toast('Clocked in. Drive safe.');
     // First clock-in on a phone that can show notification buttons: ask once, straight from the tap.
-    if (noticeSupported() && state.settings.shiftNotice === undefined && Notification.permission === 'default') {
+    if (noticeSupported() && state.settings.shiftNotice === undefined && noticeUnasked()) {
       askForNotice().then((ok) => update((st) => (st.settings.shiftNotice = ok)));
     }
   },
@@ -1803,20 +1817,34 @@ document.addEventListener('visibilitychange', () => {
   render();
   driveBackupIfDue();
   runQueue();
+  // Notifications may have been switched on or off in the phone's settings meanwhile.
+  if (isNative) loadNoticeState().then(() => { refreshNotice(state); if (ui.view === 'settings') render(); });
 });
 
 // ---------- notification buttons ----------
 // Drops and finishes tapped on the "On shift" notification are left as notes by sw.js.
 // Apply them with the same code as the app's own buttons.
 let queueRunning = null;
+let queueAgain = false;
 function runQueue() {
-  queueRunning ||= takeQueued().then((notes) => {
+  if (queueRunning) {
+    queueAgain = true; // a button was pressed while the last notes were being applied
+    return queueRunning;
+  }
+  queueRunning = Promise.all([takeQueued(), isNative ? nativeTakeQueued().catch(() => []) : []]).then(([a, b]) => {
+    const notes = [...a, ...b].sort((x, y) => String(x.at).localeCompare(String(y.at)));
     if (!notes.length) return null;
     let res;
     update((st) => (res = applyQueued(st, notes)));
     if (res.drops && !res.finished) toast(`${plural(res.drops, 'drop')} added from the notification`);
     return res;
-  }).finally(() => (queueRunning = null));
+  }).finally(() => {
+    queueRunning = null;
+    if (queueAgain) {
+      queueAgain = false;
+      runQueue();
+    }
+  });
   return queueRunning;
 }
 
@@ -1842,17 +1870,23 @@ if ('BroadcastChannel' in window) {
 navigator.serviceWorker?.addEventListener('message', (e) => {
   if (e.data?.type === 'open-wrap') runQueue().then(() => wrapPendingShift(e.data.shiftId));
 });
-onSaved(refreshNotice);
+onSaved(() => refreshNotice(state));
+onNative('queued', () => runQueue());
+onNative('openWrap', (d) => runQueue().then(() => wrapPendingShift(d.shiftId)));
 
 render(true);
 problems.forEach((m) => alert(m));
-runQueue().then(openWrapFromLink);
-refreshNotice();
+runQueue().then(openWrapFromLink).then(async () => {
+  if (!isNative) return;
+  const id = await nativeTakeLaunchWrap().catch(() => null);
+  if (id) wrapPendingShift(id);
+});
+loadNoticeState().then(() => refreshNotice(state));
 window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
 snapshot('Daily');
 if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});
 driveBackupIfDue();
-requestPersist().then((p) => {
+(isNative ? Promise.resolve(true) : requestPersist()).then((p) => {
   ui.persisted = p;
   if (ui.view === 'settings') render();
 });
@@ -1865,7 +1899,8 @@ window.addEventListener('hashchange', () => {
   if (rows?.length) rotaImportSheet(rows);
 });
 
-if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+// The Android app has its files built in, so it doesn't need the offline cache.
+if ('serviceWorker' in navigator && location.protocol !== 'file:' && !isNative) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 

@@ -390,42 +390,22 @@ async function check(name, fn) {
       assert.equal((await state()).shifts.length, before);
     });
 
-    await check('second job: Deliveroo on a moped, order pay entered at the end', async () => {
+    await check('job picker offers Domino\'s and Regular job only', async () => {
       await p.clock.setFixedTime(new Date('2026-12-27T18:00:00Z'));
       await p.goto(BASE);
       await tab('settings');
       await p.click('[data-action=pick-profile]');
-      await p.click('.profile-btn[data-preset=deliveroo]');
-      await p.check('[name=vehicle][value=moped]', { force: true });
-      await submitSheet();
-      let st = await state();
-      const j = st.jobs.find((x) => x.profile === 'deliveroo');
-      assert.ok(j && j.gig && j.delivery, 'gig delivery job');
-      assert.equal(j.vehicle, 'moped');
-      assert.equal(j.rate, 0);
-      assert.equal(j.pay.tips, 'wage', 'in-app tips come with the payout');
-      await tab('home');
-      await p.click(`[data-action=clock-in][data-job="${j.id}"]`);
-      for (let i = 0; i < 4; i++) await p.click('.drop-btn');
-      await p.clock.setFixedTime(new Date('2026-12-27T21:00:00Z'));
-      await p.click('[data-action=clock-out]');
-      await p.fill('[name=fees]', '31.40');
-      await p.fill('[name=cardTips]', '3');
-      await submitSheet();
-      await p.waitForSelector('.wrapped');
-      assert.match(await p.textContent('.wrapped'), /£34\.40/, 'order pay + tips');
-      await p.click('.wrapped [data-action=close-sheet]');
-      st = await state();
-      const s = st.shifts.find((x) => x.jobId === j.id);
-      assert.equal(s.delivery.fees, 31.4);
-      assert.equal(s.delivery.count, 4);
+      const offered = await p.$$eval('.profile-btn', (els) => els.map((e) => e.dataset.preset));
+      assert.deepEqual(offered, ['dominos', '']);
+      await p.click('[data-action=close-sheet]');
     });
 
-    await check('other delivery on own moped: no Domino\'s extras, fuel cost worked out from mpg', async () => {
+    await check('Domino\'s on own moped: far drops shown, fuel cost worked out from mpg', async () => {
       await tab('settings');
       await p.click('[data-action=pick-profile]');
-      await p.click('.profile-btn[data-preset=delivery]');
-      assert.equal(await p.isVisible('[name=farExtra]'), false, 'far drops are Domino\'s only');
+      await p.click('.profile-btn[data-preset=dominos]');
+      assert.equal(await p.isVisible('[name=farExtra]'), true, 'far drops for Domino\'s');
+      assert.deepEqual(await p.$$eval('[name=profile] option', (els) => els.map((e) => e.value)), ['dominos', ''], 'hidden kinds not offered');
       await p.check('[name=vehicle][value=moped]', { force: true });
       assert.match(await p.getAttribute('[name=economy]', 'placeholder'), /100/, 'moped-sized mpg hint');
       await p.fill('[name=name]', 'Pizza place');
@@ -436,25 +416,51 @@ async function check(name, fn) {
       await submitSheet();
       let st = await state();
       const j = st.jobs.find((x) => x.name === 'Pizza place');
-      assert.equal(j.profile, 'delivery');
+      assert.equal(j.profile, 'dominos');
       assert.equal(j.vehicle, 'moped');
       assert.equal(j.costPerMile, 0.064);
       assert.equal(j.economy, 100);
       assert.equal(j.gig, false);
 
-      // Switch to a store moped: no fuel to pay. Then to Domino's: far drops and rota types appear.
+      // Switch to a store moped: no fuel to pay. To a regular job and back.
       await p.click(`[data-action=edit-job][data-id="${j.id}"]`);
       await p.check('[name=vehicleOwner][value=work]', { force: true });
       assert.equal(await p.isVisible('[name=costPerMile]'), false);
-      await p.selectOption('[name=profile]', 'dominos');
-      assert.equal(await p.isVisible('[name=farExtra]'), true);
       await p.selectOption('[name=profile]', '');
       assert.equal(await p.isChecked('[name=delivery]'), false, 'regular job stops delivery tracking');
-      await p.selectOption('[name=profile]', 'delivery');
+      assert.equal(await p.isVisible('[name=farExtra]'), false);
+      await p.selectOption('[name=profile]', 'dominos');
       await submitSheet();
       st = await state();
       assert.equal(st.jobs.find((x) => x.id === j.id).vehicleOwner, 'work');
       assert.equal(st.jobs.find((x) => x.id === j.id).delivery, true);
+    });
+
+    await check('a Deliveroo job saved earlier still works and keeps its kind', async () => {
+      await p.evaluate(() => {
+        const st = window.workmate.state();
+        st.jobs.push({ id: 'roo', name: 'Deliveroo', color: '#12a594', rate: 0, delivery: true, gig: true, vehicle: 'moped', perDelivery: 0, perMile: 0, costPerMile: 0, appTipLabel: 'In-app tips', profile: 'deliveroo', vehicleOwner: 'own', rateChanges: [], pay: { wage: null, tips: 'wage' } });
+        window.workmate.save();
+      });
+      await p.reload();
+      await tab('settings');
+      await p.click('[data-action=edit-job][data-id="roo"]');
+      assert.equal(await p.inputValue('[name=profile]'), 'deliveroo', 'its kind is still listed for it');
+      await p.click('[data-action=close-sheet]');
+      await tab('home');
+      await p.click('[data-action=clock-in][data-job="roo"]');
+      for (let i = 0; i < 4; i++) await p.click('.drop-btn');
+      await p.clock.setFixedTime(new Date('2026-12-27T21:00:00Z'));
+      await p.click('[data-action=clock-out]');
+      await p.fill('[name=fees]', '31.40');
+      await p.fill('[name=cardTips]', '3');
+      await submitSheet();
+      await p.waitForSelector('.wrapped');
+      assert.match(await p.textContent('.wrapped'), /£34\.40/, 'order pay + tips');
+      await p.click('.wrapped [data-action=close-sheet]');
+      const s = (await state()).shifts.find((x) => x.jobId === 'roo');
+      assert.equal(s.delivery.fees, 31.4);
+      assert.equal(s.delivery.count, 4);
     });
 
     await check('data saved before work profiles still loads, as a Domino\'s job', async () => {
@@ -730,6 +736,89 @@ async function check(name, fn) {
       } finally {
         await nb.close();
       }
+    });
+
+    await check('Android app: shift notification, its buttons, backups and no Drive', async () => {
+      // A stand-in for the app's Android code (WorkMatePlugin.java), recording what the page asks of it.
+      const ctxA = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
+      await ctxA.addInitScript(() => {
+        // What Android keeps between launches (granted, queued notes, the wrap-up to open) survives a reload.
+        const kept = JSON.parse(sessionStorage.getItem('__android') || '{"queue":[],"granted":false,"wrap":null}');
+        const fake = (window.__android = { calls: [], listeners: {}, ...kept });
+        window.addEventListener('pagehide', () => sessionStorage.setItem('__android', JSON.stringify({ queue: fake.queue, granted: fake.granted, wrap: fake.wrap })));
+        window.Capacitor = {
+          isNativePlatform: () => true,
+          nativePromise: async (plugin, method, opts) => {
+            fake.calls.push({ method, opts: JSON.parse(JSON.stringify(opts || {})) });
+            if (method === 'noticeState') return { granted: fake.granted, askable: !fake.granted };
+            if (method === 'askNotice') return { granted: (fake.granted = true) };
+            if (method === 'takeQueued') { const notes = fake.queue; fake.queue = []; return { notes }; }
+            if (method === 'takeLaunchWrap') { const shiftId = fake.wrap; fake.wrap = null; return { shiftId }; }
+            return {};
+          },
+          nativeCallback: (plugin, method, opts, cb) => { fake.listeners[opts.eventName] = cb; return 'cb'; },
+        };
+      });
+      const pa = await newPage(ctxA);
+      await pa.clock.install({ time: new Date('2026-12-28T18:00:00Z') });
+      const calls = (m) => pa.evaluate((m) => window.__android.calls.filter((c) => c.method === m).map((c) => c.opts), m);
+      const st = () => pa.evaluate(() => window.workmate.state());
+      await pa.goto(BASE);
+      await pa.waitForSelector('.welcome');
+      assert.equal(await pa.isVisible('[data-action=drive-restore]'), false, 'no Google sign-in inside the app yet');
+      assert.equal(await pa.evaluate(() => navigator.serviceWorker.getRegistrations().then((r) => r.length)), 0, 'no offline cache needed in the app');
+      await pa.click('.profile-btn[value=dominos]');
+      await pa.fill('[name=rate]', '12.76');
+      await pa.fill('[name=perDelivery]', '1.80');
+      await pa.click('#sheet form button[type=submit]');
+      const job = (await st()).jobs[0];
+
+      // First clock-in asks Android for notification permission, then shows the shift.
+      await pa.click(`[data-action=clock-in][data-job="${job.id}"]`);
+      await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'askNotice'));
+      await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'updateNotice' && c.opts.live));
+      await pa.click('.drop-btn');
+      await pa.waitForFunction(() => window.__android.calls.filter((c) => c.method === 'updateNotice').pop().opts.live?.drops === 1);
+      const live = (await calls('updateNotice')).pop().live;
+      const shiftId = (await st()).live.shiftId;
+      assert.deepEqual({ ...live, startedAt: typeof live.startedAt }, { shiftId, job: job.name, delivery: true, drops: 1, startedAt: 'number' });
+
+      // +1 Delivery twice on the notification while the app is open: applied straight away.
+      await pa.evaluate((id) => {
+        window.__android.queue.push({ type: 'drop', at: new Date().toISOString(), shiftId: id, id: 'n1' }, { type: 'drop', at: new Date().toISOString(), shiftId: id, id: 'n2' });
+        window.__android.listeners.queued();
+      }, shiftId);
+      await pa.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 3);
+      // A note for some other shift is ignored.
+      await pa.evaluate(() => { window.__android.queue.push({ type: 'drop', at: new Date().toISOString(), shiftId: 'old', id: 'n3' }); window.__android.listeners.queued(); });
+      await pa.clock.runFor(500);
+      assert.equal((await st()).shifts[0].delivery.count, 3);
+
+      // Finish pressed on the notification while the app was closed; opened from "Finished · tap to add mileage".
+      await pa.clock.setFixedTime(new Date('2026-12-28T22:00:00Z'));
+      await pa.evaluate((id) => { window.__android.queue.push({ type: 'finish', at: '2026-12-28T21:30:00.000Z', shiftId: id, id: 'n4' }); window.__android.wrap = id; }, shiftId);
+      await pa.reload();
+      await pa.waitForSelector('#sheet:not([hidden]) form');
+      let s = (await st()).shifts[0];
+      assert.equal(s.actualEnd, '2026-12-28T21:30:00.000Z', 'clock stopped when Finish was pressed');
+      assert.equal((await st()).live, null);
+      await pa.waitForFunction(() => { const c = window.__android.calls.filter((c) => c.method === 'updateNotice').pop(); return c && !c.opts.live; });
+      assert.deepEqual((await calls('updateNotice')).pop().wrapPending, [shiftId], 'keeps "tap to add mileage" until wrapped up');
+
+      // Backups go through Android's share menu.
+      await pa.click('[data-action=close-sheet]');
+      await pa.click('.tabbar [data-view=settings]');
+      assert.equal(await pa.isVisible('[data-action=drive-connect]'), false);
+      assert.match(await pa.textContent('.safety'), /Protected storage/);
+      await pa.click('[data-action=export-backup]');
+      await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'shareFile'));
+      const share = (await calls('shareFile'))[0];
+      assert.match(share.name, /^workmate-backup-.*\.json$/);
+      assert.equal(JSON.parse(share.text).shifts.length, 1);
+      assert.ok((await st()).settings.lastBackup, 'marked as backed up');
+      await pa.click('[data-action=export-csv-all]');
+      await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'shareFile' && c.opts.mime === 'text/csv'));
+      await ctxA.close();
     });
 
     await check('light mode renders', async () => {
