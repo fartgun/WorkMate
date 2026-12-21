@@ -7,6 +7,8 @@ export const SHIFT_ICONS = {
   coffee: '<path d="M5 9h11v5a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5zM16 10h1.5a2.5 2.5 0 0 1 0 5H16M8 3.5v2.5M11.5 3.5v2.5"/>',
   pizza: '<path d="M12 21L3.5 6.5a17 17 0 0 1 17 0z"/><path d="M5.3 9.5a14 14 0 0 1 13.4 0"/><circle cx="10.5" cy="12" r="1"/><circle cx="13.5" cy="15" r="1"/>',
   car: '<path d="M4 16v-3.5L6 7.5h12l2 5V16M4 16h16M4 16v2.5M20 16v2.5M4.5 12.5h15"/><circle cx="8" cy="14.2" r=".6"/><circle cx="16" cy="14.2" r=".6"/>',
+  lock: '<rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5M12 14.5v2"/>',
+  zap: '<path d="M13 3L5 13.5h6L10 21l8-10.5h-6z"/>',
   home: '<path d="M4 10.5L12 4l8 6.5V20h-5v-6H9v6H4z"/>',
   suitcase: '<rect x="3.5" y="7.5" width="17" height="12" rx="2"/><path d="M9 7.5V5h6v2.5M8 7.5v12M16 7.5v12"/>',
   palm: '<path d="M12 21c0-5 .5-9 2-12M14 9c-1-3-4-4.5-8-3.5M14 9c1-3 4-4 7-2.5M14 9c-3 0-5.5 2-6 5M14 9c3 0 5 2 5.5 5"/>',
@@ -23,3 +25,11 @@ export const SHIFT_ICONS = {
 
 export const iconSvg = (key, cls = 'si') =>
   SHIFT_ICONS[key] ? `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${SHIFT_ICONS[key]}</svg>` : '';
+
+// A shift type with no icon picked shows the first letter of its name instead (e.g. "Training" → T).
+export const typeLetter = (t) => ((t?.name || t?.short || '').match(/[\p{L}\p{N}]/u)?.[0] || '').toUpperCase();
+export const typeIcon = (t, cls = 'si') => {
+  if (SHIFT_ICONS[t?.icon]) return iconSvg(t.icon, cls);
+  const l = typeLetter(t);
+  return l ? `<b class="si-letter" aria-hidden="true">${l}</b>` : '';
+};
