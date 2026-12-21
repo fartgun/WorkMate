@@ -1,0 +1,9 @@
+{
+  "versionCode": 4,
+  "versionName": "1.0.3",
+  "apk": "https://raw.githubusercontent.com/fartgun/WorkMate/main/app/WorkMate.apk",
+  "notes": [
+    "Check for updates in the app (You tab), and a reminder on Today when a new version is ready",
+    "+1 Drop button on the folded-up shift notification"
+  ]
+}

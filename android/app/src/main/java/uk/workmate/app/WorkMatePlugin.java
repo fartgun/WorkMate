@@ -112,6 +112,66 @@ public class WorkMatePlugin extends Plugin {
         call.resolve(r);
     }
 
+    // ---------- updates ----------
+
+    /** This app's version, to compare with the newest one published. */
+    @PluginMethod
+    public void appInfo(PluginCall call) {
+        JSObject r = new JSObject();
+        try {
+            android.content.pm.PackageInfo pi = getContext().getPackageManager().getPackageInfo(getContext().getPackageName(), 0);
+            r.put("versionCode", Build.VERSION.SDK_INT >= 28 ? pi.getLongVersionCode() : pi.versionCode);
+            r.put("versionName", pi.versionName);
+        } catch (Exception e) {
+            r.put("versionCode", 0);
+        }
+        call.resolve(r);
+    }
+
+    /**
+     * Downloads a new version and opens Android's installer for it. The first time, Android asks
+     * the person to allow WorkMate to install apps; then they tap Update again.
+     */
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        String url = call.getString("url", "");
+        if (!url.startsWith("https://raw.githubusercontent.com/fartgun/WorkMate/")) {
+            call.reject("Not a WorkMate download");
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !getContext().getPackageManager().canRequestPackageInstalls()) {
+            Intent allow = new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getContext().getPackageName()));
+            allow.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(allow);
+            call.reject("Allow WorkMate to install updates, then tap Update again.", "needs-permission");
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File dir = new File(getContext().getCacheDir(), "update");
+                dir.mkdirs();
+                File apk = new File(dir, "WorkMate.apk");
+                java.net.HttpURLConnection con = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                con.setConnectTimeout(15000);
+                con.setReadTimeout(30000);
+                if (con.getResponseCode() != 200) throw new Exception("download failed (" + con.getResponseCode() + ")");
+                try (java.io.InputStream in = con.getInputStream(); FileOutputStream out = new FileOutputStream(apk)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                Uri uri = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", apk);
+                Intent install = new Intent(Intent.ACTION_VIEW);
+                install.setDataAndType(uri, "application/vnd.android.package-archive");
+                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                getActivity().startActivity(install);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("Couldn't download the update. Check your signal and try again.");
+            }
+        }).start();
+    }
+
     // ---------- files ----------
 
     /** Opens Android's share menu with a file, e.g. a backup to save to Drive, Files or WhatsApp. */

@@ -42,10 +42,12 @@
 
     <!-- Permissions -->
 
-    <!-- For Google Drive backups, which talk to Google directly. There is no WorkMate server. -->
+    <!-- For checking for updates, and later Google Drive backups. There is no WorkMate server. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- The "On shift" notification (Android 13+ asks first). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- A short buzz when a drop is logged. -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Installing a new version from Settings, Check for updates (Android asks first). -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 </manifest>
