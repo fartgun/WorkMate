@@ -738,6 +738,58 @@ async function check(name, fn) {
       }
     });
 
+    await check('mileage tax back: HMRC amount minus per-drop pay, log for HMRC, tax rate', async () => {
+      const ctxT = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+      const pt = await newPage(ctxT);
+      await pt.clock.install({ time: new Date('2026-12-20T12:00:00Z') });
+      await pt.goto(BASE);
+      await pt.evaluate(() => {
+        const data = {
+          version: 3,
+          settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Griffin' },
+          jobs: [{ id: 'dom', name: "Domino's", color: '#0090ff', rate: 12.76, delivery: true, profile: 'dominos', vehicle: 'moped', vehicleOwner: 'own', perDelivery: 0.5, perMile: 0, farExtra: 0, costPerMile: 0, rateChanges: [], pay: { wage: null } }],
+          templates: [],
+          shifts: [
+            { id: 's1', jobId: 'dom', date: '2026-12-01', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 10, odoStart: 1000, odoEnd: 1050, cashTips: 0, cardTips: 0 } },
+            { id: 's2', jobId: 'dom', date: '2026-12-02', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 10, miles: 50, cashTips: 0, cardTips: 0 } },
+            { id: 's3', jobId: 'dom', date: '2026-12-03', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 4, cashTips: 0, cardTips: 0 } },
+          ],
+        };
+        localStorage.setItem('workmate.v1', JSON.stringify(data));
+        return new Promise((res) => { const r = indexedDB.deleteDatabase('workmate'); r.onsuccess = r.onerror = r.onblocked = res; });
+      });
+      await pt.reload();
+      await pt.click('.tabbar [data-view=stats]');
+      // 100 moped miles × 24p = £24, minus 20 drops × 50p = £10, so £14 to claim, £2.80 back at 20%.
+      const row = await pt.textContent('[data-action=mileage-tax].row');
+      assert.match(row, /About £2\.80 back/);
+      assert.match(row, /100 business miles · 5\.0 miles a drop · 1 shift with no miles/);
+      await pt.click('[data-action=mileage-tax].row');
+      const sheet = await pt.textContent('#sheet-body');
+      assert.match(sheet, /HMRC allows£24\.00/);
+      assert.match(sheet, /You can claim£14\.00/);
+      assert.match(sheet, /store's postcode/);
+      await pt.selectOption('[data-change=tax-rate]', '40');
+      assert.match(await pt.textContent('#sheet-body h2'), /£5\.60/);
+      const [dl] = await Promise.all([pt.waitForEvent('download'), pt.click('[data-action=mileage-log]')]);
+      assert.equal(dl.suggestedFilename(), 'workmate-mileage-log-2026-27.csv');
+      const csv = fs.readFileSync(await dl.path(), 'utf8').split('\n');
+      assert.equal(csv.length, 5, 'header, 2 shifts, total, claim');
+      assert.match(csv[1], /^2026-12-01,17:00,22:00,Moped\/motorcycle,,,.*10 drops.*,10,1000,1050,50,12,5$/);
+      assert.match(csv[4], /^Claim,.*,14,$/);
+      // Postcode on the job goes into the log, and the reminder goes.
+      await pt.click('#sheet [data-action=edit-job]');
+      await pt.fill('[name=storePostcode]', 'ab1 2cd');
+      await pt.click('#sheet form button[type=submit]');
+      assert.equal((await pt.evaluate(() => window.workmate.state())).jobs[0].storePostcode, 'AB1 2CD');
+      // A store moped can't be claimed, so the block goes.
+      await pt.evaluate(() => { const st = window.workmate.state(); st.jobs[0].vehicleOwner = 'work'; window.workmate.save(); });
+      await pt.reload();
+      await pt.click('.tabbar [data-view=stats]');
+      assert.equal(await pt.isVisible('[data-action=mileage-tax]'), false);
+      await ctxT.close();
+    });
+
     await check('Android app: shift notification, its buttons, backups and no Drive', async () => {
       // A stand-in for the app's Android code (WorkMatePlugin.java), recording what the page asks of it.
       const ctxA = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });

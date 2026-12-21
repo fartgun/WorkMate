@@ -5,7 +5,8 @@ import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShare
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
-import { shiftsCsv, shiftsIcs, backupJson, backupName } from './exporters.js';
+import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
+import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
 import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup } from './drive.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
@@ -648,10 +649,62 @@ function viewStats() {
         <div><b>${money(sum.cashTips)} / ${money(sum.cardTips)}</b><small>cash / ${esc(appLabel)}</small></div>
         ${sum.miles ? `<div><b>${round2(sum.miles)} ${unit()}</b><small>driven</small></div><div><b>${money(sum.net)}</b><small>after ~${money(sum.fuelCost)} fuel</small></div>` : ''}
       </div></section>` : ''}
+    ${mileageTaxBlock(dateKey(to > new Date() ? new Date() : to))}
     ${weekdayTable}
     <section class="block"><div class="block-head"><h2>Shifts</h2><button class="link" data-action="export-csv">Export CSV</button></div>
       ${inRange.length ? [...inRange].sort((a, b) => shiftTimes(b).start - shiftTimes(a).start).map((s) => shiftRow(s)).join('') : '<p class="empty">No shifts in this period.</p>'}
     </section>`;
+}
+
+// ---------- MILEAGE TAX RELIEF ----------
+// UK employees using their own vehicle can claim tax back on HMRC's approved rate per business mile,
+// minus what work pays towards mileage (see js/tax.js). Shown for UK settings only.
+const ukMiles = () => state.settings.currency === 'GBP' && (state.settings.distanceUnit || 'mi') === 'mi';
+const taxRate = () => num(state.settings.taxRate ?? 20);
+
+function mileageTaxBlock(dayKey) {
+  if (!ukMiles() || !state.jobs.some(claimable)) return '';
+  const year = taxYearOf(dayKey);
+  const r = mileageRelief(state.shifts, jobsById(), year, { taxRate: taxRate() });
+  if (!r.rows.length && !r.noMiles) return '';
+  return `<section class="block"><div class="block-head"><h2>Mileage tax back</h2><button class="link" data-action="mileage-tax" data-year="${year}">Details</button></div>
+    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.taxBack >= 0.005 ? `About ${money(r.taxBack)} back from HMRC` : 'Nothing to claim yet'}</span><span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
+  </section>`;
+}
+
+function mileageTaxSheet(year) {
+  ui.taxYear = year;
+  const jm = jobsById();
+  const r = mileageRelief(state.shifts, jm, year, { taxRate: taxRate() });
+  const thisYear = taxYearOf(todayKey());
+  const years = [];
+  for (let y = thisYear; y >= thisYear - YEARS_BACK; y--) years.push(y);
+  const noPostcode = state.jobs.filter((j) => claimable(j) && !j.storePostcode);
+  const rates = [[20, '20% (basic rate)'], [40, '40% (higher rate)'], [19, '19% (Scotland, starter)'], [21, '21% (Scotland, intermediate)'], [42, '42% (Scotland, higher)']];
+  openSheet(`<p class="eyebrow">Mileage tax back</p><h2>${r.taxBack >= 0.005 ? `About ${money(r.taxBack)}` : 'Nothing to claim yet'}</h2>
+    <div class="two">
+      ${field('Tax year', `<select data-change="mileage-year">${years.map((y) => `<option value="${y}" ${y === year ? 'selected' : ''}>${taxYearLabel(y)}${y === thisYear ? ' (this one)' : ''}</option>`).join('')}</select>`)}
+      ${field('Your tax rate', `<select data-change="tax-rate">${rates.map(([v, l]) => `<option value="${v}" ${taxRate() === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+    </div>
+    <table class="tbl"><tbody>
+      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
+      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
+      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
+      <tr class="best"><td>You can claim</td><td>${money(r.claim)}</td></tr>
+      <tr><td>Tax back at ${taxRate()}%</td><td><b>${money(r.taxBack)}</b></td></tr>
+    </tbody></table>
+    <p class="fine">HMRC's rate per business mile: cars ${year >= 2026 ? '55p' : '45p'} for the first 10,000 miles then 25p, mopeds and motorcycles 24p, bicycles 20p. Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
+    ${r.noMiles ? `<p class="callout">${icon('arrow')} <span>${plural(r.noMiles, 'shift')} this tax year ${r.noMiles === 1 ? 'has' : 'have'} no miles, so ${r.noMiles === 1 ? "it isn't" : "they aren't"} counted. Open ${r.noMiles === 1 ? 'it' : 'each one'} from your shifts list and add the miles.</span></p>` : ''}
+    ${noPostcode.length ? `<p class="callout">${icon('arrow')} <span>HMRC asks for the start and end postcode of each journey. Add your store's postcode to ${noPostcode.map((j) => `<button class="link" data-action="edit-job" data-id="${j.id}">${esc(j.name)}</button>`).join(', ')}.</span></p>` : ''}
+    <button class="btn primary block" data-action="mileage-log" data-year="${year}" ${r.rows.length ? '' : 'disabled'}>Mileage log for HMRC (CSV)</button>
+    <h3 class="form-sec">How to claim</h3>
+    <ol class="steps">
+      <li>Download the mileage log above and keep it. HMRC can ask to see it.</li>
+      <li>Claim on GOV.UK: search "claim tax relief for your job expenses", choose vehicles, and enter the business miles and the mileage allowance your work paid.</li>
+      <li>If you fill in a Self Assessment tax return, claim on that instead.</li>
+      <li>You can claim for this tax year and the 4 before it.</li>
+    </ol>
+    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is a guide, not tax advice: check your payslip for the mileage you were paid.</p>`);
 }
 
 // ---------- SETTINGS ----------
@@ -910,6 +963,7 @@ function refreshSchedules(form) {
   const motor = MOTOR.includes(vehicle);
   form.querySelectorAll('[data-motor-only]').forEach((el) => (el.hidden = !motor));
   form.querySelectorAll('[data-own-fuel]').forEach((el) => (el.hidden = !motor || fd.get('vehicleOwner') === 'work'));
+  form.querySelectorAll('[data-own-vehicle]').forEach((el) => (el.hidden = fd.get('vehicleOwner') === 'work' || fd.get('vehicle') === 'foot'));
   const eco = form.elements.economy;
   if (eco) eco.placeholder = `e.g. ${vehicle === 'moped' ? eco.dataset.ecoMoped : eco.dataset.ecoCar}`;
 }
@@ -995,6 +1049,7 @@ function jobForm(job, preset, focus) {
           ${field('Paid per drop', moneyInput('perDelivery', j.perDelivery))}
           ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile))}
         </div>
+        <div data-own-vehicle>${field('Store postcode', `<input name="storePostcode" value="${esc(j.storePostcode || '')}" placeholder="for your HMRC mileage log" autocapitalize="characters">`)}</div>
         <div class="two">
           ${field('App tips are called', `<input name="appTipLabel" value="${esc(j.appTipLabel || '')}" placeholder="e.g. In-app tips">`)}
           <div data-profiles="dominos">${field('Extra per far drop', moneyInput('farExtra', j.farExtra, 'optional'))}</div>
@@ -1309,6 +1364,7 @@ const forms = {
       appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay, vehicle: fd.get('vehicle') || 'car',
       vehicleOwner: fd.get('vehicleOwner') || 'own', economy: opt(fd.get('economy')), fuelPrice: opt(fd.get('fuelPrice')),
       profile: fd.get('profile') ?? '', gig: !!GIG[fd.get('profile')],
+      storePostcode: (fd.get('storePostcode') || '').trim().toUpperCase() || undefined,
     };
     update((st) => {
       let jobId = id;
@@ -1598,6 +1654,11 @@ const actions = {
   'cal-today': () => { ui.calMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1); render(); },
   paint: (el) => { ui.paint = ui.paint === el.dataset.id ? null : el.dataset.id; render(); },
   day: (el) => (ui.paint ? togglePaint(el.dataset.date) : openDay(el.dataset.date)),
+  'mileage-tax': (el) => mileageTaxSheet(num(el.dataset.year)),
+  'mileage-log': (el) => {
+    const y = num(el.dataset.year);
+    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById(), taxRate()), 'text/csv');
+  },
   'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(true); },
   'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(true); },
   'bar-tip': (el) => {
@@ -1731,6 +1792,13 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   switch (el.dataset.change) {
+    case 'mileage-year':
+      mileageTaxSheet(num(el.value));
+      break;
+    case 'tax-rate':
+      update((st) => (st.settings.taxRate = num(el.value)));
+      mileageTaxSheet(ui.taxYear);
+      break;
     case 'setting': {
       const k = el.dataset.key;
       const v = k === 'weekStart' ? Number(el.value) : k === 'weeklyGoal' ? (el.value === '' ? undefined : num(el.value)) : el.value;

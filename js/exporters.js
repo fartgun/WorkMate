@@ -1,6 +1,7 @@
 // CSV, calendar (.ics) and backup exports.
 import { state, jobById, templateById } from './store.js';
 import { shiftPay, shiftTimes } from './calc.js';
+import { mileageRelief, taxYearLabel, VEHICLE_NAMES } from './tax.js';
 import { pad, round2, todayKey } from './util.js';
 
 const csvCell = (v) => {
@@ -20,6 +21,22 @@ export function shiftsCsv(shifts) {
       return [s.date, job?.name, templateById(s.templateId)?.name, t(start), t(end), s.breakMins || 0, round2(p.hours), p.rate, round2(p.wage), p.deliveries, round2(p.miles), round2(p.mileagePay), round2(p.cashTips), round2(p.cardTips), round2(p.tips), round2(p.total), round2(p.fuelCost), round2(p.net), s.notes];
     });
   return [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\n');
+}
+
+// Mileage log for an HMRC tax relief claim: one line per shift, as HMRC asks for (date, reason,
+// start and end postcode, miles), with the approved amount and what work paid towards it.
+export function mileageLogCsv(year, jobsById, taxRate) {
+  const r = mileageRelief(state.shifts, jobsById, year, { taxRate });
+  const head = ['Date', 'Start', 'End', 'Vehicle', 'From postcode', 'To postcode', 'Reason', 'Drops', 'Odometer start', 'Odometer end', 'Business miles', 'HMRC approved amount', 'Mileage allowance paid by employer'];
+  const rows = r.rows.map(({ shift: s, job, vehicle, miles, drops, approved, paid }) => {
+    const { start, end } = shiftTimes(s);
+    const t = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const pc = job.storePostcode || '';
+    return [s.date, t(start), t(end), VEHICLE_NAMES[vehicle] || vehicle, pc, pc, `Delivery driving for ${job.name}: ${drops} ${drops === 1 ? 'drop' : 'drops'} from the store and back`, drops, s.delivery?.odoStart ?? '', s.delivery?.odoEnd ?? '', round2(miles), round2(approved), round2(paid)];
+  });
+  const total = ['Total', '', '', '', '', '', `Tax year ${taxYearLabel(year)}`, r.drops, '', '', round2(r.miles), round2(r.approved), round2(r.paid)];
+  const claim = ['Claim', '', '', '', '', '', 'Approved amount minus mileage allowance paid', '', '', '', '', round2(r.claim), ''];
+  return [head, ...rows, total, claim].map((row) => row.map(csvCell).join(',')).join('\n');
 }
 
 const icsDate = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(d.getHours())}${pad(d.getMinutes())}00`;

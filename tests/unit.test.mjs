@@ -262,3 +262,62 @@ test('finish can never end a shift before it started', () => {
   assert.equal(st.shifts[0].actualEnd, '2026-12-20T17:00:00.000Z');
   assert.equal(addDrop(st), null, 'no drop once off shift');
 });
+
+// ---------- mileage tax relief ----------
+import { taxYearOf, approvedRate, mileageRelief } from '../js/tax.js';
+
+test('UK tax year starts on 6 April', () => {
+  assert.equal(taxYearOf('2026-04-05'), 2025);
+  assert.equal(taxYearOf('2026-04-06'), 2026);
+  assert.equal(taxYearOf('2027-01-10'), 2026);
+});
+
+test('HMRC approved rates: 55p cars from 2026/27 (45p before), 25p after 10,000, 24p mopeds, 20p bikes', () => {
+  assert.equal(approvedRate('car', 2026), 0.55);
+  assert.equal(approvedRate('car', 2025), 0.45);
+  assert.equal(approvedRate('car', 2026, 10000), 0.25);
+  assert.equal(approvedRate('moped', 2026), 0.24);
+  assert.equal(approvedRate('bike', 2026), 0.2);
+});
+
+test('mileage relief: approved amount minus per-drop mileage pay, own vehicles only', () => {
+  const jobs = {
+    car: { id: 'car', delivery: true, vehicle: 'car', vehicleOwner: 'own', perDelivery: 1.5, rate: 12 },
+    moped: { id: 'moped', delivery: true, vehicle: 'moped', vehicleOwner: 'own', perDelivery: 1, rate: 12 },
+    store: { id: 'store', delivery: true, vehicle: 'moped', vehicleOwner: 'work', perDelivery: 0.5, rate: 12 },
+  };
+  const sh = (id, jobId, date, miles, count) => ({ id, jobId, date, start: '17:00', end: '22:00', delivery: { count, miles } });
+  const shifts = [
+    sh('a', 'car', '2026-05-01', 60, 10), // approved 60 × 0.55 = 33, paid 15
+    sh('b', 'moped', '2026-05-02', 50, 10), // approved 50 × 0.24 = 12, paid 10
+    sh('c', 'store', '2026-05-03', 40, 8), // store moped: not claimable
+    sh('d', 'car', '2026-05-04', 0, 5), // no miles entered
+    sh('e', 'car', '2025-05-01', 100, 10), // last tax year
+  ];
+  const r = mileageRelief(shifts, jobs, 2026, { taxRate: 20, now: new Date('2026-12-01T12:00:00') });
+  assert.equal(r.miles, 110);
+  assert.equal(Math.round(r.approved * 100), 4500);
+  assert.equal(Math.round(r.paid * 100), 2500);
+  assert.equal(Math.round(r.claim * 100), 2000);
+  assert.equal(Math.round(r.taxBack * 100), 400);
+  assert.equal(r.noMiles, 1);
+  assert.equal(r.workVehicleMiles, 40);
+  assert.equal(r.rows.length, 2);
+  assert.equal(r.milesPerDrop, 5.5);
+});
+
+test('mileage relief: car miles over 10,000 in a tax year drop to 25p, split within a shift', () => {
+  const jobs = { car: { id: 'car', delivery: true, vehicle: 'car', vehicleOwner: 'own', perDelivery: 0, rate: 0 } };
+  const shifts = [
+    { id: 'a', jobId: 'car', date: '2026-06-01', start: '17:00', end: '22:00', delivery: { count: 0, miles: 9990 } },
+    { id: 'b', jobId: 'car', date: '2026-06-02', start: '17:00', end: '22:00', delivery: { count: 0, miles: 20 } },
+  ];
+  const r = mileageRelief(shifts, jobs, 2026, { now: new Date('2026-12-01T12:00:00') });
+  assert.equal(Math.round(r.rows[1].approved * 100), Math.round((10 * 0.55 + 10 * 0.25) * 100));
+});
+
+test('mileage relief: never negative when work pays more than HMRC\'s rate', () => {
+  const jobs = { m: { id: 'm', delivery: true, vehicle: 'moped', vehicleOwner: 'own', perDelivery: 2, rate: 0 } };
+  const r = mileageRelief([{ id: 'a', jobId: 'm', date: '2026-06-01', start: '17:00', end: '22:00', delivery: { count: 10, miles: 30 } }], jobs, 2026, { now: new Date('2026-12-01T12:00:00') });
+  assert.equal(r.claim, 0);
+});
