@@ -1,0 +1,10 @@
+{
+  "appId": "uk.workmate.app",
+  "appName": "WorkMate",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": false,
+    "webContentsDebuggingEnabled": false
+  }
+}

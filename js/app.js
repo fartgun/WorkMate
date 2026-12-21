@@ -1,10 +1,12 @@
 import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
-import { noticeSupported, noticeAllowed, askForNotice, refreshNotice } from './notify.js';
+import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
+import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg } from './icons.js';
-import { shiftsCsv, shiftsIcs, backupJson, backupName } from './exporters.js';
+import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
+import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
 import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup } from './drive.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
@@ -267,7 +269,7 @@ function viewWelcome() {
     <form data-form="welcome">
       ${field('What should I call you?', `<input name="name" placeholder="Your name" autocomplete="given-name" value="${esc(state.settings.name || '')}">`)}
       <p class="fine center">What kind of work is it?</p>
-      ${PROFILES.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
+      ${OFFERED.map((x, i) => `<button class="profile-btn${i ? '' : ' primary'}" name="preset" value="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}
     </form>
     ${driveAvailable() ? '<button class="link center-link" data-action="drive-restore">Restore from Google Drive</button>' : ''}
     <button class="link center-link" data-action="import">Restore from a backup file</button>
@@ -647,10 +649,62 @@ function viewStats() {
         <div><b>${money(sum.cashTips)} / ${money(sum.cardTips)}</b><small>cash / ${esc(appLabel)}</small></div>
         ${sum.miles ? `<div><b>${round2(sum.miles)} ${unit()}</b><small>driven</small></div><div><b>${money(sum.net)}</b><small>after ~${money(sum.fuelCost)} fuel</small></div>` : ''}
       </div></section>` : ''}
+    ${mileageTaxBlock(dateKey(to > new Date() ? new Date() : to))}
     ${weekdayTable}
     <section class="block"><div class="block-head"><h2>Shifts</h2><button class="link" data-action="export-csv">Export CSV</button></div>
       ${inRange.length ? [...inRange].sort((a, b) => shiftTimes(b).start - shiftTimes(a).start).map((s) => shiftRow(s)).join('') : '<p class="empty">No shifts in this period.</p>'}
     </section>`;
+}
+
+// ---------- MILEAGE TAX RELIEF ----------
+// UK employees using their own vehicle can claim tax back on HMRC's approved rate per business mile,
+// minus what work pays towards mileage (see js/tax.js). Shown for UK settings only.
+const ukMiles = () => state.settings.currency === 'GBP' && (state.settings.distanceUnit || 'mi') === 'mi';
+const taxRate = () => num(state.settings.taxRate ?? 20);
+
+function mileageTaxBlock(dayKey) {
+  if (!ukMiles() || !state.jobs.some(claimable)) return '';
+  const year = taxYearOf(dayKey);
+  const r = mileageRelief(state.shifts, jobsById(), year, { taxRate: taxRate() });
+  if (!r.rows.length && !r.noMiles) return '';
+  return `<section class="block"><div class="block-head"><h2>Mileage tax back</h2><button class="link" data-action="mileage-tax" data-year="${year}">Details</button></div>
+    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.taxBack >= 0.005 ? `About ${money(r.taxBack)} back from HMRC` : 'Nothing to claim yet'}</span><span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
+  </section>`;
+}
+
+function mileageTaxSheet(year) {
+  ui.taxYear = year;
+  const jm = jobsById();
+  const r = mileageRelief(state.shifts, jm, year, { taxRate: taxRate() });
+  const thisYear = taxYearOf(todayKey());
+  const years = [];
+  for (let y = thisYear; y >= thisYear - YEARS_BACK; y--) years.push(y);
+  const noPostcode = state.jobs.filter((j) => claimable(j) && !j.storePostcode);
+  const rates = [[20, '20% (basic rate)'], [40, '40% (higher rate)'], [19, '19% (Scotland, starter)'], [21, '21% (Scotland, intermediate)'], [42, '42% (Scotland, higher)']];
+  openSheet(`<p class="eyebrow">Mileage tax back</p><h2>${r.taxBack >= 0.005 ? `About ${money(r.taxBack)}` : 'Nothing to claim yet'}</h2>
+    <div class="two">
+      ${field('Tax year', `<select data-change="mileage-year">${years.map((y) => `<option value="${y}" ${y === year ? 'selected' : ''}>${taxYearLabel(y)}${y === thisYear ? ' (this one)' : ''}</option>`).join('')}</select>`)}
+      ${field('Your tax rate', `<select data-change="tax-rate">${rates.map(([v, l]) => `<option value="${v}" ${taxRate() === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+    </div>
+    <table class="tbl"><tbody>
+      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
+      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
+      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
+      <tr class="best"><td>You can claim</td><td>${money(r.claim)}</td></tr>
+      <tr><td>Tax back at ${taxRate()}%</td><td><b>${money(r.taxBack)}</b></td></tr>
+    </tbody></table>
+    <p class="fine">HMRC's rate per business mile: cars ${year >= 2026 ? '55p' : '45p'} for the first 10,000 miles then 25p, mopeds and motorcycles 24p, bicycles 20p. Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
+    ${r.noMiles ? `<p class="callout">${icon('arrow')} <span>${plural(r.noMiles, 'shift')} this tax year ${r.noMiles === 1 ? 'has' : 'have'} no miles, so ${r.noMiles === 1 ? "it isn't" : "they aren't"} counted. Open ${r.noMiles === 1 ? 'it' : 'each one'} from your shifts list and add the miles.</span></p>` : ''}
+    ${noPostcode.length ? `<p class="callout">${icon('arrow')} <span>HMRC asks for the start and end postcode of each journey. Add your store's postcode to ${noPostcode.map((j) => `<button class="link" data-action="edit-job" data-id="${j.id}">${esc(j.name)}</button>`).join(', ')}.</span></p>` : ''}
+    <button class="btn primary block" data-action="mileage-log" data-year="${year}" ${r.rows.length ? '' : 'disabled'}>Mileage log for HMRC (CSV)</button>
+    <h3 class="form-sec">How to claim</h3>
+    <ol class="steps">
+      <li>Download the mileage log above and keep it. HMRC can ask to see it.</li>
+      <li>Claim on GOV.UK: search "claim tax relief for your job expenses", choose vehicles, and enter the business miles and the mileage allowance your work paid.</li>
+      <li>If you fill in a Self Assessment tax return, claim on that instead.</li>
+      <li>You can claim for this tax year and the 4 before it.</li>
+    </ol>
+    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is a guide, not tax advice: check your payslip for the mileage you were paid.</p>`);
 }
 
 // ---------- SETTINGS ----------
@@ -679,7 +733,7 @@ function viewSettings() {
       </div>
       ${field('Week starts on', `<select data-change="setting" data-key="weekStart">${[1, 0, 6].map((d) => `<option value="${d}" ${st.weekStart === d ? 'selected' : ''}>${weekdayNames(d, 'long')[0]}</option>`).join('')}</select>`)}
       ${noticeSupported() ? `<label class="toggle"><input type="checkbox" data-change="shift-notice" ${st.shiftNotice !== false && noticeAllowed() ? 'checked' : ''}> "On shift" notification with +1 Delivery and Finish buttons</label>
-        ${Notification.permission === 'denied' ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
+        ${!noticeAllowed() && !noticeUnasked() ? '<p class="muted">Notifications are blocked for WorkMate. Allow them in your phone settings to use this.</p>' : ''}` : ''}
     </section>
     <section class="block"><div class="block-head"><h2>Your data</h2></div>
       <button class="row" data-action="privacy"><span class="grow"><span class="title">Your privacy</span><span class="sub">Your shifts and pay stay on this phone. Nobody else sees them.</span></span><span class="chev">›</span></button>
@@ -706,6 +760,16 @@ async function backupNow() {
   const json = backupJson();
   const name = backupName();
   const mark = () => update((st) => (st.settings.lastBackup = new Date().toISOString()));
+  if (isNative) {
+    // Android's share menu: save it to Drive or Files, or send it to yourself.
+    try {
+      await nativeShareFile(name, json, 'application/json', 'Save your WorkMate backup');
+      mark();
+    } catch (e) {
+      alert(e.message || "Couldn't make the backup file");
+    }
+    return;
+  }
   try {
     const file = new File([json], name, { type: 'application/json' });
     if (navigator.canShare?.({ files: [file] })) {
@@ -899,6 +963,7 @@ function refreshSchedules(form) {
   const motor = MOTOR.includes(vehicle);
   form.querySelectorAll('[data-motor-only]').forEach((el) => (el.hidden = !motor));
   form.querySelectorAll('[data-own-fuel]').forEach((el) => (el.hidden = !motor || fd.get('vehicleOwner') === 'work'));
+  form.querySelectorAll('[data-own-vehicle]').forEach((el) => (el.hidden = fd.get('vehicleOwner') === 'work' || fd.get('vehicle') === 'foot'));
   const eco = form.elements.economy;
   if (eco) eco.placeholder = `e.g. ${vehicle === 'moped' ? eco.dataset.ecoMoped : eco.dataset.ecoCar}`;
 }
@@ -912,14 +977,17 @@ const rcRow = (c = {}) => `<div class="rc-row">
   <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
 </div>`;
 
+// For now WorkMate is for Domino's drivers (Griffin, Dec 2026), so the other delivery kinds are
+// hidden from the pickers. Jobs already saved with them keep working and keep their kind.
 const PROFILES = [
   { key: 'dominos', name: "Domino's delivery", sub: 'Per-drop mileage, far drops, TipJar, Rush / Late / Close rota' },
-  { key: 'delivery', name: 'Other delivery', sub: 'Any driving or riding job: drops, tips and mileage' },
-  { key: 'ubereats', name: 'Uber Eats', sub: 'Self-employed · pay per order · weekly payout', gig: true },
-  { key: 'deliveroo', name: 'Deliveroo', sub: 'Self-employed · pay per order · weekly invoice', gig: true },
-  { key: 'justeat', name: 'Just Eat', sub: 'Self-employed · pay per order · weekly payout', gig: true },
+  { key: 'delivery', name: 'Other delivery', sub: 'Any driving or riding job: drops, tips and mileage', hidden: true },
+  { key: 'ubereats', name: 'Uber Eats', sub: 'Self-employed · pay per order · weekly payout', gig: true, hidden: true },
+  { key: 'deliveroo', name: 'Deliveroo', sub: 'Self-employed · pay per order · weekly invoice', gig: true, hidden: true },
+  { key: 'justeat', name: 'Just Eat', sub: 'Self-employed · pay per order · weekly payout', gig: true, hidden: true },
   { key: '', name: 'Regular job', sub: 'Shop, café, warehouse… hours and pay only' },
 ];
+const OFFERED = PROFILES.filter((x) => !x.hidden);
 // What each gig app does, so the job starts set up right. Payout days vary, so the user confirms their own.
 const GIG = {
   ubereats: { name: 'Uber Eats', color: '#46a758', note: "Uber's earnings week runs Monday 4am to Monday 3:59am and is paid out automatically once a week. Set a payout day you've had." },
@@ -950,7 +1018,7 @@ function nextWeekday(wd) {
 
 function profilePicker() {
   openSheet(`<p class="eyebrow">New job</p><h2>What kind of work?</h2>
-    ${PROFILES.map((x) => `<button class="profile-btn" data-action="new-job" data-preset="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}`);
+    ${OFFERED.map((x) => `<button class="profile-btn" data-action="new-job" data-preset="${x.key}"><b>${esc(x.name)}</b><small>${esc(x.sub)}</small></button>`).join('')}`);
 }
 
 function jobForm(job, preset, focus) {
@@ -963,7 +1031,7 @@ function jobForm(job, preset, focus) {
   const mode = (v) => (v && typeof v === 'object' ? 'own' : v || 'none');
   openSheet(`<p class="eyebrow">${job ? 'Edit job' : 'New job'}</p><h2>${esc(j.name || 'Your job')}</h2>
     <form data-form="job" data-id="${job?.id || ''}">
-      ${field('Kind of work', `<select name="profile">${PROFILES.map((x) => `<option value="${x.key}" ${(j.profile ?? '') === x.key ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`)}
+      ${field('Kind of work', `<select name="profile">${PROFILES.filter((x) => !x.hidden || x.key === (j.profile ?? '')).map((x) => `<option value="${x.key}" ${(j.profile ?? '') === x.key ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`)}
       ${field('Job name', `<input name="name" required value="${esc(j.name)}" placeholder="e.g. Delivery driver">`)}
       <div class="two">
         ${field('Hourly rate', moneyInput('rate', j.rate))}
@@ -981,6 +1049,7 @@ function jobForm(job, preset, focus) {
           ${field('Paid per drop', moneyInput('perDelivery', j.perDelivery))}
           ${field(`Paid per ${unit()}`, moneyInput('perMile', j.perMile))}
         </div>
+        <div data-own-vehicle>${field('Store postcode', `<input name="storePostcode" value="${esc(j.storePostcode || '')}" placeholder="for your HMRC mileage log" autocapitalize="characters">`)}</div>
         <div class="two">
           ${field('App tips are called', `<input name="appTipLabel" value="${esc(j.appTipLabel || '')}" placeholder="e.g. In-app tips">`)}
           <div data-profiles="dominos">${field('Extra per far drop', moneyInput('farExtra', j.farExtra, 'optional'))}</div>
@@ -1295,6 +1364,7 @@ const forms = {
       appTipLabel: (fd.get('appTipLabel') || '').trim(), rateChanges, pay, vehicle: fd.get('vehicle') || 'car',
       vehicleOwner: fd.get('vehicleOwner') || 'own', economy: opt(fd.get('economy')), fuelPrice: opt(fd.get('fuelPrice')),
       profile: fd.get('profile') ?? '', gig: !!GIG[fd.get('profile')],
+      storePostcode: (fd.get('storePostcode') || '').trim().toUpperCase() || undefined,
     };
     update((st) => {
       let jobId = id;
@@ -1508,7 +1578,7 @@ const actions = {
     navigator.vibrate?.(30);
     toast('Clocked in. Drive safe.');
     // First clock-in on a phone that can show notification buttons: ask once, straight from the tap.
-    if (noticeSupported() && state.settings.shiftNotice === undefined && Notification.permission === 'default') {
+    if (noticeSupported() && state.settings.shiftNotice === undefined && noticeUnasked()) {
       askForNotice().then((ok) => update((st) => (st.settings.shiftNotice = ok)));
     }
   },
@@ -1584,6 +1654,11 @@ const actions = {
   'cal-today': () => { ui.calMonth = new Date(new Date().getFullYear(), new Date().getMonth(), 1); render(); },
   paint: (el) => { ui.paint = ui.paint === el.dataset.id ? null : el.dataset.id; render(); },
   day: (el) => (ui.paint ? togglePaint(el.dataset.date) : openDay(el.dataset.date)),
+  'mileage-tax': (el) => mileageTaxSheet(num(el.dataset.year)),
+  'mileage-log': (el) => {
+    const y = num(el.dataset.year);
+    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById(), taxRate()), 'text/csv');
+  },
   'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(true); },
   'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(true); },
   'bar-tip': (el) => {
@@ -1717,6 +1792,13 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   switch (el.dataset.change) {
+    case 'mileage-year':
+      mileageTaxSheet(num(el.value));
+      break;
+    case 'tax-rate':
+      update((st) => (st.settings.taxRate = num(el.value)));
+      mileageTaxSheet(ui.taxYear);
+      break;
     case 'setting': {
       const k = el.dataset.key;
       const v = k === 'weekStart' ? Number(el.value) : k === 'weeklyGoal' ? (el.value === '' ? undefined : num(el.value)) : el.value;
@@ -1803,20 +1885,34 @@ document.addEventListener('visibilitychange', () => {
   render();
   driveBackupIfDue();
   runQueue();
+  // Notifications may have been switched on or off in the phone's settings meanwhile.
+  if (isNative) loadNoticeState().then(() => { refreshNotice(state); if (ui.view === 'settings') render(); });
 });
 
 // ---------- notification buttons ----------
 // Drops and finishes tapped on the "On shift" notification are left as notes by sw.js.
 // Apply them with the same code as the app's own buttons.
 let queueRunning = null;
+let queueAgain = false;
 function runQueue() {
-  queueRunning ||= takeQueued().then((notes) => {
+  if (queueRunning) {
+    queueAgain = true; // a button was pressed while the last notes were being applied
+    return queueRunning;
+  }
+  queueRunning = Promise.all([takeQueued(), isNative ? nativeTakeQueued().catch(() => []) : []]).then(([a, b]) => {
+    const notes = [...a, ...b].sort((x, y) => String(x.at).localeCompare(String(y.at)));
     if (!notes.length) return null;
     let res;
     update((st) => (res = applyQueued(st, notes)));
     if (res.drops && !res.finished) toast(`${plural(res.drops, 'drop')} added from the notification`);
     return res;
-  }).finally(() => (queueRunning = null));
+  }).finally(() => {
+    queueRunning = null;
+    if (queueAgain) {
+      queueAgain = false;
+      runQueue();
+    }
+  });
   return queueRunning;
 }
 
@@ -1842,17 +1938,23 @@ if ('BroadcastChannel' in window) {
 navigator.serviceWorker?.addEventListener('message', (e) => {
   if (e.data?.type === 'open-wrap') runQueue().then(() => wrapPendingShift(e.data.shiftId));
 });
-onSaved(refreshNotice);
+onSaved(() => refreshNotice(state));
+onNative('queued', () => runQueue());
+onNative('openWrap', (d) => runQueue().then(() => wrapPendingShift(d.shiftId)));
 
 render(true);
 problems.forEach((m) => alert(m));
-runQueue().then(openWrapFromLink);
-refreshNotice();
+runQueue().then(openWrapFromLink).then(async () => {
+  if (!isNative) return;
+  const id = await nativeTakeLaunchWrap().catch(() => null);
+  if (id) wrapPendingShift(id);
+});
+loadNoticeState().then(() => refreshNotice(state));
 window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your phone may be out of space. Back up now!", { label: 'Back up', fn: backupNow }));
 snapshot('Daily');
 if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});
 driveBackupIfDue();
-requestPersist().then((p) => {
+(isNative ? Promise.resolve(true) : requestPersist()).then((p) => {
   ui.persisted = p;
   if (ui.view === 'settings') render();
 });
@@ -1865,7 +1967,8 @@ window.addEventListener('hashchange', () => {
   if (rows?.length) rotaImportSheet(rows);
 });
 
-if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+// The Android app has its files built in, so it doesn't need the offline cache.
+if ('serviceWorker' in navigator && location.protocol !== 'file:' && !isNative) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 

@@ -1,3 +1,4 @@
+import { isNative, nativeShareFile } from './native.js';
 // Small helpers shared across the app.
 
 export const uid = () =>
@@ -76,6 +77,8 @@ export const weekdayNames = (weekStart = 1, style = 'short') => {
 };
 
 export function download(filename, text, type = 'text/plain') {
+  // The Android app can't download files: it opens Android's share menu instead (save or send it).
+  if (isNative) return nativeShareFile(filename, text, type).catch((e) => alert(e.message || "Couldn't share the file"));
   const blob = new Blob([text], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

@@ -3,6 +3,7 @@
 // person's own Drive. WorkMate only asks for Google's "drive.file" permission, which lets it see
 // the files it made itself (the "WorkMate backups" folder) and nothing else in their Drive.
 import { GOOGLE_CLIENT_ID } from './config.js';
+import { isNative } from './native.js';
 
 const SCOPE = 'https://www.googleapis.com/auth/drive.file';
 const TOKEN_KEY = 'workmate.driveToken'; // short-lived (1 hour) Google pass, kept off backups
@@ -12,7 +13,9 @@ const API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD = 'https://www.googleapis.com/upload/drive/v3';
 const NAME = /^workmate-backup-\d{4}-\d{2}-\d{2}\.json$/;
 
-export const driveAvailable = () => !!GOOGLE_CLIENT_ID;
+// Not in the Android app yet: Google doesn't allow its sign-in window inside apps, so the app
+// will need Android's own Google sign-in for this. Until then the app backs up through Android's share menu.
+export const driveAvailable = () => !!GOOGLE_CLIENT_ID && !isNative;
 
 // Google's sign-in code. Loaded ahead of time where possible, because the sign-in window has to
 // open straight from a tap, and phones block it if the tap had to wait for a download first.

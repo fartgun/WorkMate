@@ -3,9 +3,15 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/unit.test.mjs && node tests/e2e.cjs"
+    "test": "node --test tests/unit.test.mjs && node tests/e2e.cjs",
+    "android:sync": "node scripts/copy-web.mjs && cap sync android"
   },
   "devDependencies": {
     "playwright": "^1.49.0"
+  },
+  "dependencies": {
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/cli": "^9.2.0",
+    "@capacitor/core": "^9.2.0"
   }
 }
