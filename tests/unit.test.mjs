@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles, fuelCostPerUnit } from '../js/calc.js';
 import { periodsBetween, payStreams, periodAmount } from '../js/pay.js';
+import { typeIcon, typeLetter } from '../js/icons.js';
 import { dateKey, parseKey, addDays, startOfWeek } from '../js/util.js';
 
 const d = (s) => new Date(`${s}T00:00`);
@@ -320,4 +321,14 @@ test('mileage relief: never negative when work pays more than HMRC\'s rate', () 
   const jobs = { m: { id: 'm', delivery: true, vehicle: 'moped', vehicleOwner: 'own', perDelivery: 2, rate: 0 } };
   const r = mileageRelief([{ id: 'a', jobId: 'm', date: '2026-06-01', start: '17:00', end: '22:00', delivery: { count: 10, miles: 30 } }], jobs, 2026, { now: new Date('2026-12-01T12:00:00') });
   assert.equal(r.claim, 0);
+});
+
+test('shift type with no icon shows the first letter of its name', () => {
+  assert.equal(typeLetter({ name: 'training' }), 'T');
+  assert.equal(typeLetter({ name: '  (Early) shift' }), 'E');
+  assert.equal(typeLetter({ name: '', short: 'MTG' }), 'M');
+  assert.equal(typeLetter({ name: '' }), '');
+  assert.match(typeIcon({ icon: 'none', name: 'Stock take' }), /si-letter[^>]*>S</);
+  assert.match(typeIcon({ icon: 'lock', name: 'Close' }), /<svg/);
+  assert.equal(typeIcon(undefined), '');
 });

@@ -4,7 +4,7 @@ import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNot
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
-import { SHIFT_ICONS, iconSvg } from './icons.js';
+import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
 import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
@@ -139,7 +139,7 @@ function shiftRow(s, { showDate = true } = {}) {
   return `<button class="row" data-action="edit-shift" data-id="${s.id}" style="--c:${jobColor(s)}">
     ${showDate ? `<span class="datebox"><b>${d.getDate()}</b><small>${d.toLocaleDateString(undefined, { weekday: 'short' })}</small></span>` : '<span class="tick"></span>'}
     <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
-    ${s.off ? `<span class="type-ic sm">${iconSvg(tpl?.icon)}</span>` : `<span class="amt ${worked ? '' : 'planned'}">${money(p.total)}<small>${fmtHours(p.hours)}</small></span>`}
+    ${s.off ? `<span class="type-ic sm">${typeIcon(tpl)}</span>` : `<span class="amt ${worked ? '' : 'planned'}">${money(p.total)}<small>${fmtHours(p.hours)}</small></span>`}
   </button>`;
 }
 
@@ -387,9 +387,11 @@ function viewCalendar() {
 function pill(s) {
   const t = templateById(s.templateId);
   const label = t?.short || (s.allDay ? t?.name || 'All day' : fmtShort(s));
-  return `<span class="pill" style="--c:${jobColor(s)}">${iconSvg(t?.icon)}<span>${esc(label)}</span></span>`;
+  // A letter only helps when the pill shows a time; next to the type's own name or label it would repeat it.
+  const icon = t && (SHIFT_ICONS[t.icon] || label !== t.short && label !== t.name) ? typeIcon(t) : '';
+  return `<span class="pill" style="--c:${jobColor(s)}">${icon}<span>${esc(label)}</span></span>`;
 }
-const chipIcon = (t) => (SHIFT_ICONS[t.icon] ? iconSvg(t.icon) : '<i></i>');
+const chipIcon = (t) => typeIcon(t) || '<i></i>';
 
 const fmtShort = (s) => {
   return hhmm(shiftTimes(s).start);
@@ -419,9 +421,9 @@ function calendarSheet() {
 // ---------- rota links ----------
 // A link like  …/#add=<base64 JSON>  adds a week of shifts. JSON: { s: [[date, start, finishCode], …] }
 const FINISH_TYPES = {
-  r: { name: 'Rush', end: '21:00', icon: 'car', color: '#f76b15' },
+  r: { name: 'Rush', end: '21:00', icon: 'zap', color: '#f76b15' },
   l: { name: 'Late', end: '23:00', icon: 'moon', color: '#3e63dd' },
-  close: { name: 'Close', end: '00:00', icon: 'home', color: '#e5484d' },
+  close: { name: 'Close', end: '00:00', icon: 'lock', color: '#e5484d' },
 };
 
 function decodeRotaLink() {
@@ -464,7 +466,7 @@ function rotaImportSheet(rows) {
         <input type="checkbox" name="pick" value="${x.i}" ${x.dup ? '' : 'checked'}>
         <span class="datebox" style="--c:${x.t?.color || job.color}"><b>${parseKey(x.date).getDate()}</b><small>${parseKey(x.date).toLocaleDateString(undefined, { weekday: 'short' })}</small></span>
         <span class="grow"><b>${x.start}${x.code ? ` → ${esc(x.code)}` : ''}</b><small>${x.dup ? 'already on your rota' : x.t ? `${esc(x.t.name)} · usually done by ${x.t.end}` : 'finish not given'}</small></span>
-        ${x.t ? `<span class="type-ic sm" style="--c:${x.t.color}">${iconSvg(x.t.icon)}</span>` : ''}
+        ${x.t ? `<span class="type-ic sm" style="--c:${x.t.color}">${typeIcon(x.t)}</span>` : ''}
       </label>`).join('')}
       <p class="fine">Finish times are only a guess for planning your pay. Your real hours come from clocking in and out. You can change the guesses in You → Shift types.</p>
       <button class="btn primary block" type="submit">Add to my rota</button>
@@ -762,7 +764,7 @@ function viewSettings() {
       }).join('') || '<p class="empty">No jobs yet.</p>'}
     </section>
     <section class="block"><div class="block-head"><h2>Shift types</h2><button class="link" data-action="new-template">Add</button></div>
-      ${state.templates.map((t) => `<button class="row" data-action="edit-template" data-id="${t.id}" style="--c:${t.color || jobById(t.jobId)?.color}"><span class="type-ic">${SHIFT_ICONS[t.icon] ? iconSvg(t.icon) : esc((t.short || t.name).slice(0, 2))}</span><span class="grow"><span class="title">${esc(t.name)}</span><span class="sub">${t.allDay ? 'All day' : `${t.start}–${t.end}${num(t.breakMins) ? ` · ${t.breakMins}m break` : ''}`}${t.off ? ' · not paid work' : ''}${t.reminder && t.reminder !== 'none' ? ' · reminder' : ''}</span></span><span class="chev">›</span></button>`).join('') || '<p class="empty">Reusable shifts like "Close 17:00–23:00". Drop them onto the calendar in one tap.</p>'}
+      ${state.templates.map((t) => `<button class="row" data-action="edit-template" data-id="${t.id}" style="--c:${t.color || jobById(t.jobId)?.color}"><span class="type-ic">${typeIcon(t)}</span><span class="grow"><span class="title">${esc(t.name)}</span><span class="sub">${t.allDay ? 'All day' : `${t.start}–${t.end}${num(t.breakMins) ? ` · ${t.breakMins}m break` : ''}`}${t.off ? ' · not paid work' : ''}${t.reminder && t.reminder !== 'none' ? ' · reminder' : ''}</span></span><span class="chev">›</span></button>`).join('') || '<p class="empty">Reusable shifts like "Close 17:00–23:00". Drop them onto the calendar in one tap.</p>'}
     </section>
     <section class="block"><div class="block-head"><h2>You</h2></div>
       ${field('Name', `<input data-change="setting" data-key="name" value="${esc(st.name || '')}" placeholder="Your name">`)}
@@ -1137,7 +1139,7 @@ function jobForm(job, preset, focus) {
 const REMINDERS = [['none', 'No reminder'], ['0', 'When it starts'], ['15', '15 minutes before'], ['30', '30 minutes before'], ['60', '1 hour before'], ['120', '2 hours before'], ['1440', 'The day before']];
 const reminderOptions = (sel) => REMINDERS.map(([v, l]) => `<option value="${v}" ${String(sel) === v ? 'selected' : ''}>${l}</option>`).join('');
 const TYPE_PRESETS = [
-  { name: 'Close', icon: 'moon', start: '17:00', end: '23:00', color: '#e5484d' },
+  { name: 'Close', icon: 'lock', start: '17:00', end: '23:00', color: '#e5484d' },
   { name: 'Lunch', icon: 'sun', start: '11:00', end: '15:00', color: '#12a594' },
   { name: 'Double', icon: 'pizza', start: '11:00', end: '23:00', color: '#f76b15' },
   { name: 'Annual leave', icon: 'palm', allDay: true, off: true, color: '#46a758', reminder: 'none' },
@@ -1151,12 +1153,12 @@ function templateForm(t, preset) {
   openSheet(`<p class="eyebrow">${t ? 'Edit shift type' : 'New shift type'}</p><h2>${esc(x.name || 'Shift type')}</h2>
     ${t ? '' : `<p class="fine">Start from one of these, or make your own below.</p><div class="chip-wrap">${TYPE_PRESETS.map((p, i) => `<button type="button" class="chip" style="--c:${p.color}" data-action="type-preset" data-i="${i}">${iconSvg(p.icon)}${esc(p.name)}</button>`).join('')}</div>`}
     <form data-form="template" data-id="${t?.id || ''}" style="--c:${x.color}">
-      <div class="type-preview"><span class="pill big" id="tp-pill">${iconSvg(x.icon)}<span>${esc(x.short || x.name || 'Preview')}</span></span></div>
+      <div class="type-preview"><span class="pill big" id="tp-pill">${typeIcon(x)}<span>${esc(x.short || x.name || 'Preview')}</span></span></div>
       <div class="two">
         ${field('Name', `<input name="name" required value="${esc(x.name)}" placeholder="e.g. Close, Annual leave">`)}
         ${field('Short label', `<input name="short" maxlength="6" value="${esc(x.short)}" placeholder="blank = start time">`)}
       </div>
-      ${field('Icon', `<div class="icon-pick">${Object.keys(SHIFT_ICONS).map((k) => `<label><input type="radio" name="icon" value="${k}" ${x.icon === k ? 'checked' : ''}><span>${k === 'none' ? 'Aa' : iconSvg(k)}</span></label>`).join('')}</div>`)}
+      ${field('Icon', `<div class="icon-pick">${Object.keys(SHIFT_ICONS).map((k) => `<label><input type="radio" name="icon" value="${k}" ${x.icon === k ? 'checked' : ''}><span${k === 'none' ? ' data-letter' : ''}>${k === 'none' ? typeLetter(x) || 'Aa' : iconSvg(k)}</span></label>`).join('')}</div>`)}
       ${field('Colour', colorPicker(x.color))}
       ${state.jobs.length > 1 ? field('Job', `<select name="jobId">${state.jobs.map((j) => `<option value="${j.id}" ${j.id === x.jobId ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`) : `<input type="hidden" name="jobId" value="${x.jobId}">`}
       <label class="toggle"><input type="checkbox" name="allDay" ${x.allDay ? 'checked' : ''}> All day</label>
@@ -1178,7 +1180,10 @@ function refreshTypePreview(form) {
   form.querySelector('[data-times]').hidden = form.elements.allDay.checked;
   const icon = form.elements.icon?.value;
   const label = form.elements.short.value || (form.elements.allDay.checked ? form.elements.name.value : form.elements.start.value) || 'Preview';
-  document.getElementById('tp-pill').innerHTML = `${iconSvg(icon)}<span>${esc(label)}</span>`;
+  const name = form.elements.name.value;
+  document.getElementById('tp-pill').innerHTML = `${typeIcon({ icon, name })}<span>${esc(label)}</span>`;
+  const letterOpt = form.querySelector('.icon-pick [data-letter]');
+  if (letterOpt) letterOpt.textContent = typeLetter({ name }) || 'Aa';
 }
 
 function shiftForm(s, date, quick = false) {

@@ -163,6 +163,14 @@ function migrateJob(j) {
   return { ...j, profile: j.delivery ? 'dominos' : '' };
 }
 
+// The Domino's rota types used to show a house for Close and a car for Rush. Swap those old
+// defaults for the clearer padlock and lightning bolt; an icon the driver picked themselves stays.
+const OLD_ROTA_ICONS = { close: ['home', 'lock'], r: ['car', 'zap'] };
+function migrateTemplate(t) {
+  const swap = t && OLD_ROTA_ICONS[t.rotaCode];
+  return swap && t.icon === swap[0] ? { ...t, icon: swap[1] } : t;
+}
+
 export function migrate(data) {
   const d = defaults();
   const out = {
@@ -171,7 +179,7 @@ export function migrate(data) {
     version: SCHEMA,
     settings: { ...d.settings, ...(data?.settings || {}) },
     jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
-    templates: Array.isArray(data?.templates) ? data.templates : [],
+    templates: Array.isArray(data?.templates) ? data.templates.map(migrateTemplate) : [],
     shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) : [],
     received: data?.received && typeof data.received === 'object' ? data.received : {},
   };

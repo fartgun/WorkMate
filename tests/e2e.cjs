@@ -88,6 +88,7 @@ async function check(name, fn) {
       assert.equal(st.jobs[0].profile, 'dominos');
       assert.equal(st.jobs[0].vehicle, 'car');
       assert.deepEqual(st.templates.map((t) => t.name).sort(), ['Close', 'Late', 'Rush'], "Domino's profile sets up rota types");
+      assert.deepEqual(Object.fromEntries(st.templates.map((t) => [t.name, t.icon])), { Rush: 'zap', Late: 'moon', Close: 'lock' }, 'rota types get padlock / moon / bolt icons');
       assert.equal(st.settings.name, 'Griffin');
     });
 
@@ -161,6 +162,19 @@ async function check(name, fn) {
       await p.reload();
       await p.waitForSelector('.live');
       assert.equal(await p.textContent('#drop-count'), '6');
+    });
+
+    await check('old house / car icons on saved rota types become padlock / bolt', async () => {
+      await p.evaluate(() => {
+        const st = JSON.parse(localStorage.getItem('workmate.v1'));
+        for (const t of st.templates) if (t.rotaCode === 'close') t.icon = 'home'; else if (t.rotaCode === 'r') t.icon = 'car'; else if (t.rotaCode === 'l') t.icon = 'star';
+        localStorage.setItem('workmate.v1', JSON.stringify(st));
+      });
+      await p.reload();
+      await p.waitForSelector('.live');
+      const icons = Object.fromEntries((await state()).templates.filter((t) => t.rotaCode).map((t) => [t.rotaCode, t.icon]));
+      assert.deepEqual(icons, { r: 'zap', l: 'star', close: 'lock' }, "a driver's own pick (star) is kept");
+      await p.evaluate(() => { window.workmate.state().templates.find((t) => t.rotaCode === 'l').icon = 'moon'; window.workmate.save(); });
     });
 
     await check('app killed mid-shift and reopened hours later: time and drops carry on', async () => {
@@ -267,6 +281,17 @@ async function check(name, fn) {
       const leave = st.shifts.find((s) => s.date === '2026-12-31');
       assert.equal(leave.allDay, true);
       assert.equal(leave.off, true);
+    });
+
+    await check('custom shift type with no icon shows the first letter of its name', async () => {
+      await p.click('.chip.add');
+      await p.fill('[data-form=template] [name=name]', 'training');
+      assert.equal((await p.textContent('#tp-pill .si-letter')).trim(), 'T', 'preview shows T');
+      assert.equal((await p.textContent('.icon-pick [data-letter]')).trim(), 'T', 'icon picker offers the letter');
+      await shot('type-letter-form');
+      await submitSheet();
+      assert.equal((await p.textContent('[data-action=paint] >> text=training >> .si-letter')).trim(), 'T');
+      await shot('type-letter-rota');
     });
 
     await check('phone calendar file has reminders and all-day events', async () => {
