@@ -11,7 +11,7 @@
 
 const KEY = 'workmate.v1';
 const listeners = new Set();
-const SCHEMA = 2;
+const SCHEMA = 3;
 let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
@@ -30,6 +30,7 @@ export function defaults() {
     templates: [],
     shifts: [],
     received: {},
+    holidayPay: [], // see js/holiday.js
     live: null, // { shiftId }
   };
 }
@@ -171,6 +172,18 @@ function migrateTemplate(t) {
   return swap && t.icon === swap[0] ? { ...t, icon: swap[1] } : t;
 }
 
+// Holiday tracking (December 2026): an unpaid shift type called Annual leave or Holiday counts
+// towards the allowance, and so do the days already on the calendar with it.
+const HOLIDAY_NAME = /^\s*(annual leave|holidays?|leave)\s*$/i;
+const migrateHolidayType = (t) => (t && !('holiday' in t) ? { ...t, holiday: !!t.off && HOLIDAY_NAME.test(t.name || '') } : t);
+function migrateShift(s, templates, version) {
+  const out = { ...s };
+  if (s.off && !('holiday' in s) && templates.some((t) => t?.id === s.templateId && t.holiday)) out.holiday = true;
+  // All-day paid shifts used to count as 24 hours. Mark the old ones, so the app can say whose totals moved.
+  if (!(version >= 3) && s.allDay && !s.off && s.paidHours === undefined) out.was24 = true;
+  return out;
+}
+
 // Backups made before December 2026 don't say whether a Google Drive backup is due (`due`: when it
 // became due, or null) or whether Google needs a tap first.
 function migrateDrive(settings) {
@@ -181,14 +194,16 @@ function migrateDrive(settings) {
 
 export function migrate(data) {
   const d = defaults();
+  const templates = Array.isArray(data?.templates) ? data.templates.map(migrateTemplate).map(migrateHolidayType) : [];
   const out = {
     ...d,
     ...data,
     version: SCHEMA,
     settings: migrateDrive({ ...d.settings, ...(data?.settings || {}) }),
     jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
-    templates: Array.isArray(data?.templates) ? data.templates.map(migrateTemplate) : [],
-    shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) : [],
+    templates,
+    shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)).map((s) => migrateShift(s, templates, data.version)) : [],
+    holidayPay: Array.isArray(data?.holidayPay) ? data.holidayPay.filter((e) => e && e.id && /^\d{4}-\d{2}-\d{2}$/.test(e.date)) : [],
     received: data?.received && typeof data.received === 'object' ? data.received : {},
   };
   // A live marker pointing at a shift that no longer exists would break the Today screen.
