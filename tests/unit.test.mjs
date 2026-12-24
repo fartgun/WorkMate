@@ -265,7 +265,7 @@ test('finish can never end a shift before it started', () => {
 });
 
 // ---------- mileage tax relief ----------
-import { taxYearOf, approvedRate, mileageRelief } from '../js/tax.js';
+import { taxYearOf, approvedRate, mileageRelief, taxablePay, incomeTax, personalAllowance, estimateTaxBack, TAX_YEARS } from '../js/tax.js';
 
 test('UK tax year starts on 6 April', () => {
   assert.equal(taxYearOf('2026-04-05'), 2025);
@@ -295,12 +295,11 @@ test('mileage relief: approved amount minus per-drop mileage pay, own vehicles o
     sh('d', 'car', '2026-05-04', 0, 5), // no miles entered
     sh('e', 'car', '2025-05-01', 100, 10), // last tax year
   ];
-  const r = mileageRelief(shifts, jobs, 2026, { taxRate: 20, now: new Date('2026-12-01T12:00:00') });
+  const r = mileageRelief(shifts, jobs, 2026, { now: new Date('2026-12-01T12:00:00') });
   assert.equal(r.miles, 110);
   assert.equal(Math.round(r.approved * 100), 4500);
   assert.equal(Math.round(r.paid * 100), 2500);
   assert.equal(Math.round(r.claim * 100), 2000);
-  assert.equal(Math.round(r.taxBack * 100), 400);
   assert.equal(r.noMiles, 1);
   assert.equal(r.workVehicleMiles, 40);
   assert.equal(r.rows.length, 2);
@@ -321,6 +320,103 @@ test('mileage relief: never negative when work pays more than HMRC\'s rate', () 
   const jobs = { m: { id: 'm', delivery: true, vehicle: 'moped', vehicleOwner: 'own', perDelivery: 2, rate: 0 } };
   const r = mileageRelief([{ id: 'a', jobId: 'm', date: '2026-06-01', start: '17:00', end: '22:00', delivery: { count: 10, miles: 30 } }], jobs, 2026, { now: new Date('2026-12-01T12:00:00') });
   assert.equal(r.claim, 0);
+});
+
+// ---------- the tax back estimate ----------
+const near = (a, b, msg) => assert.ok(Math.abs(a - b) < 0.005, `${msg || ''} expected ${b}, got ${a}`);
+const est = (pay, claim, extra = {}) => estimateTaxBack({ pay, claim, year: 2026, ...extra });
+
+test('tax back: under the Personal Allowance it is £0, with the reason', () => {
+  const r = est(9000, 500);
+  assert.equal(r.taxBack, 0);
+  assert.equal(r.reason, 'under');
+  assert.equal(est(12570, 500).reason, 'under', 'exactly on the allowance');
+});
+
+test('tax back: just over the allowance, never more than the tax paid', () => {
+  const r = est(12670, 1000); // £100 over: £20 tax, though 20% of the claim is £200
+  near(r.tax, 20);
+  near(r.taxBack, 20);
+  assert.equal(r.reason, 'capped');
+});
+
+test('tax back: well over the allowance, at the rate for the pay, splitting across bands', () => {
+  near(est(25000, 1000).taxBack, 200);
+  assert.equal(est(25000, 1000).reason, '');
+  near(est(60000, 1000).taxBack, 400);
+  near(est(50770, 1000).taxBack, 500 * 0.4 + 500 * 0.2, 'half in each band');
+  near(est(16000, 1000, { region: 'scotland' }).taxBack, 190);
+  near(est(35000, 1000, { region: 'scotland' }).taxBack, 210);
+});
+
+test('tax back: income tax paid, typed in from a payslip, is the cap instead of the estimate', () => {
+  const r = est(25000, 1000, { details: { taxPaid: 50 } });
+  near(r.taxBack, 50);
+  assert.equal(r.reason, 'capped');
+  near(est(25000, 1000, { details: { taxPaid: 2486 } }).taxBack, 200);
+  // WorkMate only knows about part of the pay, but the payslip shows tax was paid.
+  near(est(5000, 1000, { details: { taxPaid: 900 } }).taxBack, 200);
+  assert.equal(est(25000, 1000, { details: { taxPaid: 0 } }).taxBack, 0);
+  assert.equal(est(25000, 1000, { details: { taxPaid: 0 } }).reason, 'nonepaid');
+});
+
+test('tax back: other pay counts, "I don\'t pay income tax" wins, unknown years give no estimate', () => {
+  near(est(9000, 1000, { details: { otherPay: 10000 } }).taxBack, 200);
+  assert.deepEqual([est(25000, 1000, { details: { noTax: true, taxPaid: 500 } })].map((r) => [r.taxBack, r.reason])[0], [0, 'notax']);
+  assert.equal(est(25000, 0).reason, 'noclaim');
+  assert.equal(est(25000, 1000, { year: 2027 }).reason, 'norates');
+  assert.equal(approvedRate('car', 2027), 0, 'no guessing future mileage rates');
+});
+
+test('income tax by year: allowance taper, and every year has its figures and GOV.UK links', () => {
+  near(incomeTax(12570, 2026), 0);
+  near(incomeTax(50270, 2026), 7540);
+  near(personalAllowance(110000, 2026), 7570);
+  near(personalAllowance(130000, 2026), 0);
+  near(incomeTax(12570 + 3967, 2026, 'scotland'), 3967 * 0.19);
+  near(incomeTax(160000, 2022), 37700 * 0.2 + (150000 - 37700) * 0.4 + 10000 * 0.45);
+  for (const [y, t] of Object.entries(TAX_YEARS)) {
+    for (const u of [t.taxUrl, t.mileageUrl]) assert.match(u, /^https:\/\/www\.gov\.uk\//, y);
+    for (const b of [t.uk, t.scotland]) assert.equal(b.at(-1)[0], Infinity, y);
+  }
+});
+
+test('two jobs: pay adds up, mileage is worked out per job, tax-free mileage is left out of pay', () => {
+  const now = new Date('2026-12-01T12:00:00');
+  const jobs = {
+    a: { id: 'a', delivery: true, vehicle: 'car', vehicleOwner: 'own', perDelivery: 1, rate: 10 },
+    b: { id: 'b', delivery: true, vehicle: 'moped', vehicleOwner: 'own', perDelivery: 3, rate: 10 },
+    shop: { id: 'shop', rate: 20 },
+    store: { id: 'store', delivery: true, vehicle: 'moped', vehicleOwner: 'work', perDelivery: 0.5, rate: 10 },
+  };
+  const sh = (jobId, date, delivery) => ({ id: jobId + date, jobId, date, start: '10:00', end: '15:00', delivery });
+  const shifts = [
+    sh('a', '2026-06-01', { count: 10, miles: 100, cashTips: 7, cardTips: 4 }), // allowed 55, paid 10: claim 45
+    sh('b', '2026-06-02', { count: 10, miles: 100 }), // allowed 24, paid 30: 6 over, so taxable
+    sh('shop', '2026-06-03'),
+    sh('store', '2026-06-04', { count: 10, miles: 40 }), // store's moped: £5 mileage pay is taxable
+    sh('shop', '2026-12-20'), // not worked yet
+    sh('shop', '2026-04-05'), // last tax year
+  ];
+  const holidayPay = [{ id: 'h', jobId: 'shop', date: '2026-07-01', amount: 80 }, { id: 'later', jobId: 'shop', date: '2027-01-10', amount: 80 }];
+  near(mileageRelief(shifts, jobs, 2026, { now }).claim, 45, 'job b being paid over the odds does not reduce job a');
+  const pay = taxablePay(shifts, holidayPay, jobs, 2026, { now });
+  near(pay.wages, 50 + 50 + 100 + 50);
+  near(pay.appTips, 4);
+  near(pay.holiday, 80);
+  near(pay.mileage, 6 + 5);
+  near(pay.total, 345);
+});
+
+test('past 10,000 miles: each job has its own 10,000, and the estimate follows', () => {
+  const now = new Date('2026-12-01T12:00:00');
+  const car = (id) => ({ id, delivery: true, vehicle: 'car', vehicleOwner: 'own', perDelivery: 0, rate: 0 });
+  const jobs = { a: car('a'), b: car('b') };
+  const sh = (jobId, date, miles) => ({ id: jobId + date, jobId, date, start: '10:00', end: '15:00', delivery: { count: 0, miles } });
+  const one = mileageRelief([sh('a', '2026-06-01', 9000), sh('a', '2026-06-02', 3000)], jobs, 2026, { now });
+  near(one.claim, 10000 * 0.55 + 2000 * 0.25);
+  near(est(30000, one.claim).taxBack, 1200);
+  near(mileageRelief([sh('a', '2026-06-01', 9000), sh('b', '2026-06-02', 3000)], jobs, 2026, { now }).claim, 12000 * 0.55);
 });
 
 test('shift type with no icon shows the first letter of its name', () => {

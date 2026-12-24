@@ -790,7 +790,7 @@ async function check(name, fn) {
       }
     });
 
-    await check('mileage tax back: HMRC amount minus per-drop pay, log for HMRC, tax rate', async () => {
+    await check('mileage tax back: an honest estimate, log for HMRC, boxes for other pay and tax paid', async () => {
       const ctxT = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
       const pt = await newPage(ctxT);
       await pt.clock.install({ time: new Date('2026-12-20T12:00:00Z') });
@@ -798,7 +798,8 @@ async function check(name, fn) {
       await pt.evaluate(() => {
         const data = {
           version: 3,
-          settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Griffin' },
+          // Saved by an older version, which asked for a tax rate instead.
+          settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Sam', taxRate: 21 },
           jobs: [{ id: 'dom', name: "Domino's", color: '#0090ff', rate: 12.76, delivery: true, profile: 'dominos', vehicle: 'moped', vehicleOwner: 'own', perDelivery: 0.5, perMile: 0, farExtra: 0, costPerMile: 0, rateChanges: [], pay: { wage: null } }],
           templates: [],
           shifts: [
@@ -812,17 +813,39 @@ async function check(name, fn) {
       });
       await pt.reload();
       await pt.click('.tabbar [data-view=stats]');
-      // 100 moped miles × 24p = £24, minus 20 drops × 50p = £10, so £14 to claim, £2.80 back at 20%.
+      const saved = await pt.evaluate(() => window.workmate.state());
+      assert.equal(saved.settings.taxRegion, 'scotland', 'a Scottish rate becomes Scotland');
+      assert.ok(!('taxRate' in saved.settings));
+      assert.equal(saved.shifts.length, 3);
+      // 100 moped miles × 24p = £24, minus 20 drops × 50p = £10, so £14 to claim. Three shifts' pay is
+      // far under the Personal Allowance, so nothing comes back.
       const row = await pt.textContent('[data-action=mileage-tax].row');
-      assert.match(row, /About £2\.80 back/);
+      assert.match(row, /About £0 back from HMRC \(estimate\)/);
+      if (SHOTS) { await pt.waitForTimeout(900); await pt.screenshot({ path: path.join(SHOTS, '37-main.png') }); }
+      assert.match(row, /about £191\.40, which is under the £12,570/);
       assert.match(row, /100 business miles · 5\.0 miles a drop · 1 shift with no miles/);
       await pt.click('[data-action=mileage-tax].row');
       const sheet = await pt.textContent('#sheet-body');
       assert.match(sheet, /HMRC allows£24\.00/);
-      assert.match(sheet, /You can claim£14\.00/);
+      assert.match(sheet, /You can claim tax back on£14\.00/);
+      assert.match(sheet, /This is an estimate/);
+      assert.ok(await pt.isEnabled('[data-action=mileage-log]'), 'the log still downloads at £0');
+      if (SHOTS) { await pt.waitForTimeout(900); await pt.screenshot({ path: path.join(SHOTS, '37-mileage-zero.png') }); }
       assert.match(sheet, /store's postcode/);
-      await pt.selectOption('[data-change=tax-rate]', '40');
-      assert.match(await pt.textContent('#sheet-body h2'), /£5\.60/);
+      const title = () => pt.textContent('#sheet-body h2');
+      const box = async (key, v) => { await pt.fill(`[data-key=${key}]`, v); await pt.dispatchEvent(`[data-key=${key}]`, 'change'); };
+      await pt.selectOption('[data-change=tax-region]', 'uk');
+      await box('otherPay', '20000');
+      assert.match(await title(), /About £2\.80 back/);
+      await box('taxPaid', '1.50');
+      assert.match(await title(), /About £1\.50 back/);
+      assert.match(await pt.textContent('#tax-why'), /can't get back more income tax than you've paid/);
+      if (SHOTS) await pt.screenshot({ path: path.join(SHOTS, '37-mileage-tax.png') });
+      await pt.check('[data-change=tax-none]');
+      assert.match(await title(), /About £0 back/);
+      assert.match(await pt.textContent('#tax-why'), /don't pay income tax/);
+      await pt.uncheck('[data-change=tax-none]');
+      assert.match(await title(), /About £1\.50 back/, 'the boxes are remembered');
       const [dl] = await Promise.all([pt.waitForEvent('download'), pt.click('[data-action=mileage-log]')]);
       assert.equal(dl.suggestedFilename(), 'workmate-mileage-log-2026-27.csv');
       const csv = fs.readFileSync(await dl.path(), 'utf8').split('\n');
