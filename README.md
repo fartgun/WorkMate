@@ -61,7 +61,7 @@ They also run on GitHub for every push.
 ## Keeping your data safe
 
 - Stored on the phone in the browser's storage, marked as *protected* when the app is installed.
-- **Back up automatically to Google Drive** (You tab): after every shift a copy goes to a *WorkMate backups* folder in your own Drive. WorkMate can only see the files it made there. Needs a one-off setup by whoever hosts the app, see [docs/google-drive-setup.md](docs/google-drive-setup.md).
+- **Back up automatically to Google Drive** (You tab): after every shift a copy goes to a *WorkMate backups* folder in your own Drive. WorkMate can only see the files it made there. This works on the web and in the Android app. The app's copies have their own names (`workmate-backup-app-DATE.json`), so the two never overwrite each other, and either can restore both. In the app, a backup that can't be sent (no signal) stays due and is tried again whenever the app is open. Needs a one-off setup by whoever hosts the app, see [docs/google-drive-setup.md](docs/google-drive-setup.md).
 - **Back up now** (You tab) shares a backup file to Google Drive or anywhere else. Without Drive backups on, the app offers it after a shift if your last backup is over a day old.
 - A daily safety copy is kept on the phone for 14 days, to roll back mistakes.
 - If two copies of the app are open (installed app and a Chrome tab) they stay in sync instead of overwriting each other.

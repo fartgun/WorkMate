@@ -573,15 +573,16 @@ async function check(name, fn) {
           const qy = url.searchParams.get('q');
           const parent = /'([^']+)' in parents/.exec(qy)?.[1];
           const files = qy.includes('google-apps.folder') ? list.filter((f) => f.folder) : list.filter((f) => f.parents?.includes(parent));
-          return json({ files: files.map(({ id, name, modifiedTime }) => ({ id, name, modifiedTime })) });
+          return json({ files: files.map(({ id, name, modifiedTime, description }) => ({ id, name, modifiedTime, description })) });
         }
         if (req.method() === 'GET') return r.fulfill({ headers: { ...cors, 'Content-Type': 'application/json' }, body: drive.files[id].body });
         if (req.method() === 'DELETE') { delete drive.files[id]; return r.fulfill({ status: 204, headers: cors }); }
         const raw = req.postData();
+        if (req.method() === 'PATCH' && !url.pathname.startsWith('/upload')) { Object.assign(drive.files[id], JSON.parse(raw)); return json({ id }); }
         if (url.pathname === '/drive/v3/files') { const f = { id: `f${++drive.n}`, folder: true, ...JSON.parse(raw) }; drive.files[f.id] = f; return json({ id: f.id }); }
         const parts = raw.split(/--workmate\w+(?:--)?\r?\n?/).filter((x) => x.trim()).map((x) => x.split('\r\n\r\n').slice(1).join('\r\n\r\n').replace(/\r\n$/, ''));
-        const f = id ? drive.files[id] : { id: `f${++drive.n}`, ...JSON.parse(parts[0]) };
-        Object.assign(f, { body: parts[1], modifiedTime: new Date().toISOString() });
+        const f = id ? drive.files[id] : { id: `f${++drive.n}` };
+        Object.assign(f, JSON.parse(parts[0]), { body: parts[1], modifiedTime: new Date().toISOString() });
         drive.files[f.id] = f;
         return json({ id: f.id });
       });
@@ -815,7 +816,7 @@ async function check(name, fn) {
       await ctxT.close();
     });
 
-    await check('Android app: shift notification, its buttons, backups and no Drive', async () => {
+    await check('Android app: shift notification, its buttons and share-menu backups', async () => {
       // A stand-in for the app's Android code (WorkMatePlugin.java), recording what the page asks of it.
       const ctxA = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
       await ctxA.addInitScript(() => {
@@ -845,7 +846,7 @@ async function check(name, fn) {
       const st = () => pa.evaluate(() => window.workmate.state());
       await pa.goto(BASE);
       await pa.waitForSelector('.welcome');
-      assert.equal(await pa.isVisible('[data-action=drive-restore]'), false, 'no Google sign-in inside the app yet');
+      assert.ok(await pa.isVisible('[data-action=drive-restore]'), 'can restore from Drive on a new phone');
       assert.equal(await pa.evaluate(() => navigator.serviceWorker.getRegistrations().then((r) => r.length)), 0, 'no offline cache needed in the app');
       await pa.click('.profile-btn[value=dominos]');
       await pa.fill('[name=rate]', '12.76');
@@ -888,7 +889,8 @@ async function check(name, fn) {
       // Backups go through Android's share menu.
       await pa.click('[data-action=close-sheet]');
       await pa.click('.tabbar [data-view=settings]');
-      assert.equal(await pa.isVisible('[data-action=drive-connect]'), false);
+      await pa.waitForSelector('[data-action=drive-connect]'); // offered, but off until turned on
+      assert.equal((await calls('driveToken')).length, 0, 'Google is not asked until they turn it on');
       assert.match(await pa.textContent('.safety'), /Protected storage/);
       await pa.click('[data-action=export-backup]');
       await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'shareFile'));
@@ -914,6 +916,174 @@ async function check(name, fn) {
       await pa.click('.tabbar [data-view=home]');
       await pa.waitForSelector('.nudge[data-action=update-sheet]:has-text("WorkMate 1.0.3 is ready")');
       await ctxA.close();
+    });
+
+    // The Android app's own Google sign-in (WorkMatePlugin.java), with the same pretend Drive.
+    const android = async (time) => {
+      const c = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
+      await fakeGoogle(c);
+      await c.route('https://raw.githubusercontent.com/**', (r) => r.abort());
+      await c.addInitScript(() => {
+        delete window.google; // the web sign-in must not be used in the app
+        // google: 'ask' (not allowed yet), 'ok' (allowed), 'offline', 'close' (person closes the window)
+        const a = (window.__a = { google: sessionStorage.getItem('g') || 'ask', token: 'tok', calls: [], forgot: [], queue: [], cb: {} });
+        window.setGoogle = (v) => { a.google = v; sessionStorage.setItem('g', v); };
+        window.Capacitor = {
+          isNativePlatform: () => true,
+          nativePromise: async (plugin, method, opts) => {
+            if (method === 'driveToken') {
+              a.calls.push(opts);
+              if (a.google === 'offline') throw Object.assign(new Error('x'), { code: 'offline' });
+              if (a.google === 'close') return opts.tap ? { cancelled: true } : { needsTap: true };
+              if (a.google === 'ask') { if (!opts.tap) return { needsTap: true }; window.setGoogle('ok'); }
+              return { token: a.token };
+            }
+            if (method === 'driveForget') { a.forgot.push(opts.token); a.token = 'tok'; return {}; }
+            if (method === 'takeQueued') { const notes = a.queue; a.queue = []; return { notes }; }
+            if (method === 'noticeState' || method === 'askNotice') return { granted: true };
+            return {};
+          },
+          nativeCallback: (plugin, method, opts, cb) => { a.cb[opts.eventName] = cb; return 'cb'; },
+        };
+      });
+      const page = await newPage(c);
+      await page.clock.install({ time: new Date(time) });
+      await page.goto(BASE);
+      return { c, page, st: () => page.evaluate(() => window.workmate.state()) };
+    };
+    const seedApp = async (page, shifts = 1, settings = {}) => {
+      const list = Array.from({ length: shifts }, (_, i) => ({ id: `s${i}`, jobId: 'j', date: `2026-12-${String(i + 1).padStart(2, '0')}`, start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 5, miles: 20 } }));
+      await page.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), { version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, ...settings }, jobs: [{ id: 'j', name: 'Test job', color: '#0090ff', profile: 'dominos', delivery: true, rate: 12, perDelivery: 1.5, rateChanges: [], pay: { wage: null } }], templates: [], shifts: list, received: {}, live: null });
+      await page.reload();
+      await page.waitForSelector('.tabbar');
+    };
+    const body = (name) => JSON.parse(backups().find((f) => f.name === name).body);
+    drive.files = {};
+
+    await check('Android app: connect Drive, then every shift backs up without a share menu', async () => {
+      const { c, page, st } = await android('2026-12-28T10:00:00Z');
+      await seedApp(page, 1);
+      await page.click('.tabbar [data-view=settings]');
+      // Closing Google's window changes nothing.
+      await page.evaluate(() => window.setGoogle('close'));
+      await page.click('[data-action=drive-connect]');
+      await page.click('[data-action=drive-go]');
+      await page.clock.runFor(300);
+      assert.ok(!(await st()).settings.drive?.on);
+      await page.evaluate(() => window.setGoogle('ask'));
+      await page.click('[data-action=drive-go]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
+      const first = (await page.evaluate(() => window.__a.calls)).filter((x) => x.tap && x.choose);
+      assert.equal(first.length, 2, 'connecting lets them choose the Google account');
+      assert.deepEqual(backups().map((f) => f.name), ['workmate-backup-app-2026-12-28.json']);
+      assert.equal(backups()[0].description, '1 shift');
+
+      // Finish: backed up at once, before the last bits are filled in, and again after.
+      await page.clock.setFixedTime(new Date('2026-12-29T17:00:00Z'));
+      await page.click('.tabbar [data-view=home]');
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-29T21:00:00Z'));
+      await page.click('[data-action=clock-out]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-29') && !window.workmate.state().settings.drive.due);
+      assert.equal(body('workmate-backup-app-2026-12-29.json').shifts.length, 2);
+      await page.fill('#sheet [name=miles]', '31');
+      await page.click('#sheet form button[type=submit]');
+      await page.waitForSelector('.toast:has-text("Backed up to Google Drive")');
+      assert.ok(body('workmate-backup-app-2026-12-29.json').shifts.some((s) => s.delivery?.miles === 31), 'miles added at the end are in the backup');
+      assert.ok(!(await page.isVisible('.wrapped [data-action=export-backup]')), 'no share-menu backup asked for');
+
+      // Finish pressed on the notification.
+      await page.click('.wrapped [data-action=close-sheet]');
+      await page.clock.setFixedTime(new Date('2026-12-30T17:00:00Z'));
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-30T21:00:00Z'));
+      await page.evaluate(() => { window.__a.queue.push({ type: 'finish', at: new Date().toISOString(), shiftId: window.workmate.state().live.shiftId, id: 'n1' }); window.__a.cb.queued(); });
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-30'));
+      assert.equal(body('workmate-backup-app-2026-12-30.json').shifts.length, 3);
+
+      // Google's pass is not saved anywhere on the phone, nor in the backup.
+      const saved = await page.evaluate(() => JSON.stringify({ ...localStorage }));
+      assert.ok(!/"tok"|driveToken/.test(saved));
+      assert.ok(backups().every((f) => !f.body.includes('"tok"')));
+      await c.close();
+    });
+
+    await check('Android app: no signal keeps the backup due, says so, and sends it later', async () => {
+      drive.files = {};
+      const { c, page, st } = await android('2026-12-28T17:00:00Z');
+      await seedApp(page, 1, { drive: { on: true, lastAt: '2026-12-28T16:00:00.000Z', problem: null } });
+      await page.evaluate(() => window.setGoogle('offline'));
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-28T21:00:00Z'));
+      await page.click('[data-action=clock-out]');
+      await page.click('#sheet form button[type=submit]');
+      await page.waitForSelector('.wrapped', { timeout: 5000 });
+      await page.waitForFunction(() => window.workmate.state().settings.drive.problem);
+      let dr = (await st()).settings.drive;
+      assert.ok(dr.due, 'still due');
+      assert.equal(backups().length, 0);
+      await page.click('.wrapped [data-action=close-sheet]');
+      await page.click('.tabbar [data-view=settings]');
+      assert.match(await page.textContent('.safety'), /didn't finish[\s\S]*Couldn't reach Google[\s\S]*Last one that worked: .*28 Dec/);
+      // Signal comes back, and Android is still holding a pass Google no longer takes.
+      await page.evaluate(() => { window.setGoogle('ok'); window.__a.token = 'old'; window.dispatchEvent(new Event('online')); });
+      await page.waitForFunction(() => !window.workmate.state().settings.drive.due);
+      dr = (await st()).settings.drive;
+      assert.equal(dr.problem, null);
+      assert.deepEqual(await page.evaluate(() => window.__a.forgot), ['old']);
+      assert.equal(body('workmate-backup-app-2026-12-28.json').shifts.length, 2);
+
+      // Google wants them to connect again: the Today screen asks for one tap.
+      await page.evaluate(() => window.setGoogle('ask'));
+      await page.clock.setFixedTime(new Date('2026-12-29T09:00:00Z'));
+      await page.reload();
+      await page.waitForSelector('.nudge[data-action=drive-backup]:has-text("connect again")');
+      await page.click('.nudge[data-action=drive-backup]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-29'));
+      assert.equal(await page.isVisible('.nudge[data-action=drive-backup]'), false);
+      await c.close();
+    });
+
+    await check('Android app: restore on a new phone from the app or web copies, and never replace a fuller backup', async () => {
+      const folder = Object.values(drive.files).find((f) => f.folder).id;
+      const data = body('workmate-backup-app-2026-12-29.json');
+      drive.files.web = { id: 'web', name: 'workmate-backup-2026-12-27.json', modifiedTime: '2026-12-27T22:00:00Z', parents: [folder], body: JSON.stringify({ ...data, shifts: data.shifts.slice(0, 1) }) };
+      // Reinstalled, one new shift, connected without restoring first.
+      const a = await android('2026-12-29T12:00:00Z');
+      await seedApp(a.page, 1);
+      await a.page.click('.tabbar [data-view=settings]');
+      await a.page.click('[data-action=drive-connect]');
+      await a.page.click('[data-action=drive-go]');
+      await a.page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
+      const kept = backups().find((f) => /^workmate-backup-app-2026-12-29-kept-\d+\.json$/.test(f.name));
+      assert.equal(JSON.parse(kept.body).shifts.length, 2, 'the fuller copy is still there');
+      await a.c.close();
+
+      const b = await android('2026-12-29T13:00:00Z');
+      await b.page.click('.welcome [data-action=drive-restore]');
+      await b.page.waitForSelector('[data-action=drive-restore-file]');
+      assert.match(await b.page.textContent('#sheet-body'), /Android app[\s\S]*web version/);
+      await b.page.click(`[data-action=drive-restore-file][data-id="${kept.id}"]`);
+      await b.page.waitForFunction(() => window.workmate.state().shifts.length === 2);
+      const got = await b.st();
+      assert.deepEqual(got.shifts, data.shifts);
+      assert.deepEqual(got.jobs, data.jobs);
+      assert.equal(got.settings.drive.on, true);
+      await b.c.close();
+      const w = await android('2026-12-29T14:00:00Z');
+      await w.page.click('.welcome [data-action=drive-restore]');
+      await w.page.click('[data-action=drive-restore-file][data-id=web]');
+      await w.page.waitForFunction(() => window.workmate.state().shifts.length === 1);
+      await w.c.close();
+    });
+
+    await check('a backup from before automatic app backups still loads', async () => {
+      const { c, page, st } = await android('2026-12-28T10:00:00Z');
+      await seedApp(page, 3, { drive: { on: false, lastAt: '2026-12-20T10:00:00.000Z', problem: null } });
+      const s = await st();
+      assert.equal(s.shifts.length, 3);
+      assert.deepEqual(s.settings.drive, { on: false, lastAt: '2026-12-20T10:00:00.000Z', problem: null, due: null, needsTap: false });
+      await c.close();
     });
 
     await check('light mode renders', async () => {

@@ -332,3 +332,35 @@ test('shift type with no icon shows the first letter of its name', () => {
   assert.match(typeIcon({ icon: 'lock', name: 'Close' }), /<svg/);
   assert.equal(typeIcon(undefined), '');
 });
+
+// ---------- Google Drive backups ----------
+const { parseBackupName, sortBackups, backupsToDelete } = await import('../js/drive.js');
+const named = (...names) => names.map((name) => ({ id: name, name }));
+
+test('Drive backups: tells the app and web copies apart and ignores other files', () => {
+  assert.deepEqual(parseBackupName('workmate-backup-2026-12-28.json'), { app: false, day: '2026-12-28', kept: false });
+  assert.deepEqual(parseBackupName('workmate-backup-app-2026-12-28.json'), { app: true, day: '2026-12-28', kept: false });
+  assert.deepEqual(parseBackupName('workmate-backup-app-2026-12-28-kept-123.json'), { app: true, day: '2026-12-28', kept: true });
+  assert.equal(parseBackupName('holiday.json'), null);
+});
+
+test('Drive backups: newest day first, then newest saved within the day', () => {
+  const files = [
+    { name: 'workmate-backup-2026-12-27.json', modifiedTime: '2026-12-29T09:00:00Z' },
+    { name: 'workmate-backup-app-2026-12-28.json', modifiedTime: '2026-12-28T20:00:00Z' },
+    { name: 'workmate-backup-2026-12-28.json', modifiedTime: '2026-12-28T22:00:00Z' },
+    { name: 'notes.txt' },
+  ];
+  assert.deepEqual(sortBackups(files).map((f) => f.name), ['workmate-backup-2026-12-28.json', 'workmate-backup-app-2026-12-28.json', 'workmate-backup-2026-12-27.json']);
+});
+
+test('Drive backups: clearing out old days only touches the same version\'s copies', () => {
+  const files = named('workmate-backup-app-2026-12-01.json', 'workmate-backup-app-2026-12-02.json', 'workmate-backup-app-2026-12-03.json', 'workmate-backup-2026-11-01.json', 'other.json');
+  assert.deepEqual(backupsToDelete(files, 'workmate-backup-app-2026-12-04.json', 3).map((f) => f.name), ['workmate-backup-app-2026-12-01.json']);
+  assert.deepEqual(backupsToDelete(files, 'workmate-backup-2026-12-04.json', 1).map((f) => f.name), ['workmate-backup-2026-11-01.json']);
+});
+
+test('Drive backups: a copy set aside today is never cleared out today', () => {
+  const files = named('workmate-backup-app-2026-12-04-kept-1.json', 'workmate-backup-app-2026-12-03.json');
+  assert.deepEqual(backupsToDelete(files, 'workmate-backup-app-2026-12-04.json', 1).map((f) => f.name), ['workmate-backup-app-2026-12-03.json']);
+});
