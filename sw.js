@@ -116,8 +116,17 @@ async function closeTagged(tag, keep) {
   list.forEach((n) => { if (!keep || !keep(n)) n.close(); });
 }
 
-// Draws, updates or removes the notification to match what is saved.
-async function refreshNotice() {
+// Draws, updates or removes the notification to match what is saved. One at a time, in order:
+// if two ran together, one that read the data before a shift was saved could finish last and take
+// the new notification away.
+let redrawing = Promise.resolve();
+function refreshNotice() {
+  const next = redrawing.catch(() => {}).then(redrawNotice);
+  redrawing = next;
+  return next;
+}
+
+async function redrawNotice() {
   const { st, queue } = await readSaved();
   const live = liveNow(st, queue);
   const on = st && st.settings && st.settings.shiftNotice !== false && self.Notification && Notification.permission === 'granted';

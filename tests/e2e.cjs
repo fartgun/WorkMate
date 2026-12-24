@@ -713,6 +713,22 @@ async function check(name, fn) {
           await handleNotice(a, x);
         }, [action, tag]);
 
+        // A redraw that read the data before a shift was saved must not finish last and take the notification away.
+        await sw.evaluate(async () => {
+          const real = readSaved;
+          let first = true;
+          readSaved = async () => {
+            const r = await real();
+            if (!first) return r;
+            first = false;
+            await new Promise((done) => setTimeout(done, 300)); // slow phone
+            return { ...r, st: { ...r.st, live: null } }; // as it was before clocking in
+          };
+          await Promise.all([refreshNotice(), refreshNotice()]);
+          readSaved = real;
+        });
+        assert.equal((await notes('live-shift')).length, 1, 'the newest redraw wins');
+
         // +1 Delivery with the app open: counted straight away, notification updated.
         await press('drop');
         await np.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 4);
