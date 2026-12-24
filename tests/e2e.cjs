@@ -23,6 +23,16 @@ function serve() {
 
 const rotaLink = (base, rows) => base + '#add=' + Buffer.from(JSON.stringify({ s: rows })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+// Waits for an async check in the page. page.waitForFunction can't do this: it takes the promise
+// itself as a yes and carries on at once.
+async function until(page, fn) {
+  for (let i = 0; i < 200; i++) {
+    if (await page.evaluate(fn)) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Gave up waiting for ${fn}`);
+}
+
 let step = 0;
 async function check(name, fn) {
   step++;
@@ -701,7 +711,7 @@ async function check(name, fn) {
         await np.evaluate(() => navigator.serviceWorker.ready);
         const notes = (tag) => np.evaluate(async (t) => (await (await navigator.serviceWorker.ready).getNotifications({ tag: t })).map((n) => ({ title: n.title, body: n.body, actions: n.actions.map((a) => a.title), data: n.data })), tag);
         await np.evaluate(() => window.workmate.save()); // first save tells the service worker
-        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' })).length === 1);
+        await until(np, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' })).length === 1);
         let [n] = await notes('live-shift');
         assert.equal(n.title, "On shift · Domino's");
         assert.match(n.body, /^3 drops · since /);
@@ -732,7 +742,7 @@ async function check(name, fn) {
         // +1 Delivery with the app open: counted straight away, notification updated.
         await press('drop');
         await np.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 4);
-        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' }))[0]?.body.startsWith('4 drops'));
+        await until(np, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' }))[0]?.body.startsWith('4 drops'));
         assert.equal(await np.textContent('#drop-count'), '4');
 
         // +1 Delivery twice with the app closed: added when it opens again.
@@ -767,7 +777,7 @@ async function check(name, fn) {
         assert.equal(st.shifts[0].delivery.count, 6);
         assert.ok(Math.abs(new Date(st.shifts[0].actualEnd) - Date.now()) < 60e3);
         await np2.click('#sheet form[data-form=clockout] button[type=submit]');
-        await np2.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'shift-finished' })).length === 0);
+        await until(np2, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'shift-finished' })).length === 0);
         // Turned off in Settings: no notification on the next shift.
         await np2.keyboard.press('Escape'); // close the shift summary
         await np2.click('.tabbar [data-view=settings]');
