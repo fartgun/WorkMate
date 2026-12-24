@@ -32,6 +32,7 @@ No account, no server, no subscription: all data stays on your device.
 - Deliveries per hour, average tip per drop, cash vs card tips
 - Earnings chart and a by-day-of-week table (which nights are worth it)
 - CSV export
+- **Export car miles** (You tab): dates, miles and odometer readings from shifts in your own car, for a car app such as MotorMate. Drops, pay, tips and notes stay in WorkMate
 
 **Your data**
 - Stored in the browser on this device (localStorage)

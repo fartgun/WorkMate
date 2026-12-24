@@ -2,7 +2,7 @@ import { state, update, save, onChange, onSaved, takeQueued, jobById, templateBy
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
 import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
-import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
+import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit, carMiles } from './calc.js';
 import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
@@ -794,6 +794,7 @@ function viewSettings() {
       ${driveOn() ? '<button class="link center-link" data-action="drive-off">Stop Google Drive backups</button>' : ''}
       <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
+      ${state.jobs.some((j) => j.delivery) ? '<button class="btn block" data-action="export-car-miles">Export car miles (for MotorMate)</button>' : ''}
       <button class="btn danger-ghost block" data-action="reset">Erase everything</button>
     </section>`;
 }
@@ -1741,6 +1742,12 @@ const actions = {
     download(`workmate-shifts-${dateKey(from)}-to-${dateKey(to)}.csv`, shiftsCsv(shiftsBetween(state.shifts, dateKey(from), dateKey(to))), 'text/csv');
   },
   'export-csv-all': () => download(`workmate-shifts-all-${todayKey()}.csv`, shiftsCsv(state.shifts), 'text/csv'),
+  'export-car-miles': () => {
+    const { file, missing } = carMiles(state.shifts, jobsById(), { unit: unit() });
+    if (!file.trips.length) return toast('No miles in your own car yet. Add the distance or odometer to a shift first.');
+    download(`car-miles-${todayKey()}.json`, JSON.stringify(file, null, 2), 'application/json');
+    toast(`${plural(file.trips.length, 'shift')} sent${missing ? `. ${plural(missing, 'shift')} left out with no miles` : ''}.`);
+  },
   'export-ics': () => calendarSheet(),
   'export-backup': () => backupNow(),
   'drive-connect': () => driveConnectSheet(),
