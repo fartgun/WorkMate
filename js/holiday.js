@@ -2,7 +2,8 @@
 //
 // Leave: each day off is a shift marked { off: true, holiday: true }, so it shows on the calendar.
 //   `leave` on it is how much it takes off the allowance; when it isn't set, the job's setting decides.
-// Pay: entries in state.holidayPay, { id, jobId, date (the payday), amount | hours, rate, note }.
+//   `leavePay` (an amount) and `leavePayOn` (a date) replace that day's usual holiday pay and payday.
+// Pay: worked out from the days off (dayPay below), plus any typed in: entries in state.holidayPay, { id, jobId, date (the payday), amount | hours, rate, note }.
 //   They're kept apart from shifts because the money often lands on a different date from the time
 //   off, and so that it never changes hours worked, hourly rates or best nights.
 //
@@ -11,6 +12,7 @@
 //   allowances: [{ from: 'YYYY-MM-DD', amount }]   what the allowance is from that holiday year on
 //   carry: { 'YYYY-MM-DD' (a year's last day): amount brought in from the year before }
 //   count: 'all' | 'working', workDays: [0-6]       which days off use the allowance
+//   dayPay: [{ from: 'YYYY-MM-DD', amount | hours }]  holiday pay for each day off from that date on
 //   maxRun, maxInPeriod, periodMonths, blocked: [{ from, to, note }], warnDays
 // }
 import { addDays, dateKey, parseKey, num } from './util.js';
@@ -156,6 +158,28 @@ export function leaveWarnings(dates, shifts, job, today) {
     if (hit) out.push({ type: 'blocked', date: hit, note: b.note || '' });
   }
   return out;
+}
+
+/** Sets the holiday pay for each day off from a date on. Days off before it keep what they had. */
+export function withDayPay(dayPay, pay, from) {
+  return [...(dayPay || []).filter((p) => p.from < from), { from, ...pay }];
+}
+
+/** The holiday pay setting in force on a date, or null. */
+export function dayPayOn(h, key) {
+  const list = (h?.dayPay || []).filter((p) => p.from <= key).sort((a, b) => a.from.localeCompare(b.from));
+  return list[list.length - 1] || null;
+}
+
+/** Holiday pay for one day off. A half day pays half, and a day that uses no allowance pays nothing. */
+export function leavePay(s, job) {
+  if (isSet(s.leavePay)) return Math.max(0, num(s.leavePay));
+  const p = dayPayOn(job?.holiday, s.date);
+  if (!p) return 0;
+  const full = isSet(p.amount) ? num(p.amount) : num(p.hours) * ratesOn(job, s.date).rate;
+  const uses = leaveAmount(s, job);
+  const usual = job.holiday.unit === 'hours' ? num(job.holiday.hoursPerDay) : 1;
+  return full * (usual > 0 ? uses / usual : uses > 0 ? 1 : 0);
 }
 
 /** What a holiday pay entry is worth: the amount if given, otherwise hours at the rate on that payday. */

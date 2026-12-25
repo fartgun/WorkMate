@@ -1,7 +1,7 @@
 // Pay schedules: when each kind of pay lands, and which days of work it covers.
 import { addDays, dateKey, parseKey } from './util.js';
 import { shiftPay, shiftsBetween, isWorked } from './calc.js';
-import { holidayPayAmount } from './holiday.js';
+import { holidayPayAmount, isLeave, leavePay } from './holiday.js';
 
 /*
 Schedule shape:
@@ -133,6 +133,32 @@ export function periodAmount(stream, period, shifts, now = new Date()) {
 }
 
 export const streamKey = (stream, period) => `${stream.job.id}:${stream.key}:${period.payday}`;
+
+/**
+ * Holiday pay worked out from the days off, one entry per payday, in the same shape as a typed-in one.
+ * It lands on the wage payday that covers the day off, or the date set on that day (work can pay it later).
+ */
+export function leavePayEntries(shifts, jobs) {
+  const out = [];
+  for (const job of jobs) {
+    if (!job.holiday) continue;
+    const days = shifts.filter((s) => isLeave(s, job) && leavePay(s, job) > 0).sort((a, b) => a.date.localeCompare(b.date));
+    if (!days.length) continue;
+    const wage = payStreams(job).find((x) => x.key === 'wage');
+    const periods = wage ? periodsBetween(wage.schedule, addDays(parseKey(days[0].date), -7), addDays(parseKey(days[days.length - 1].date), 100)) : [];
+    const byDay = new Map();
+    for (const s of days) {
+      const date = s.leavePayOn || periods.find((p) => s.date >= p.start && s.date <= p.end)?.payday || s.date;
+      if (!byDay.has(date)) byDay.set(date, { id: `days:${date}`, auto: true, jobId: job.id, date, amount: 0, days: 0, from: s.date, to: s.date });
+      const e = byDay.get(date);
+      e.amount += leavePay(s, job);
+      e.days++;
+      e.to = s.date;
+    }
+    out.push(...byDay.values());
+  }
+  return out;
+}
 
 /** Holiday pay landing in [fromKey, toKey], in the same shape as the other pay items. */
 export function holidayPayItems(entries, jobsById, fromKey, toKey) {
