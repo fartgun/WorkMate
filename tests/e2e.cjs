@@ -1246,6 +1246,95 @@ async function check(name, fn) {
       await hctx.close();
     });
 
+    await check('add shifts from a file: preview, clash, mark, undo, and the same file twice', async () => {
+      const ictx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+      const ip = await newPage(ictx);
+      await ip.clock.install({ time: new Date('2026-12-20T12:00:00Z') });
+      const is = () => ip.evaluate(() => window.workmate.state());
+      const ishot = async (n) => { if (SHOTS) { await ip.waitForTimeout(900); await ip.screenshot({ path: path.join(SHOTS, `import-${n}.png`) }); } };
+      await ip.goto(BASE);
+      // Saved by an older version, with a shift running now.
+      await ip.evaluate(() => {
+        localStorage.setItem('workmate.v1', JSON.stringify({
+          version: 3, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Sam' },
+          jobs: [{ id: 'dom', name: "Domino's", color: '#0090ff', rate: 12, delivery: true, profile: 'dominos', vehicle: 'moped', vehicleOwner: 'own', perDelivery: 0.5, rateChanges: [], pay: { wage: null } }],
+          templates: [{ id: 'cl', jobId: 'dom', name: 'Close', icon: 'lock', color: '#0090ff', start: '17:00', end: '23:00' }],
+          shifts: [
+            { id: 's1', jobId: 'dom', date: '2026-12-01', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 10, cashTips: 0, cardTips: 0 } },
+            { id: 'live', jobId: 'dom', date: '2026-12-20', start: '11:00', end: '16:00', breakMins: 0, actualStart: '2026-12-20T11:00:00.000Z' },
+          ],
+          live: { shiftId: 'live' },
+        }));
+        return new Promise((res) => { const r = indexedDB.deleteDatabase('workmate'); r.onsuccess = r.onerror = r.onblocked = res; });
+      });
+      await ip.reload();
+      await ip.waitForFunction(() => window.workmate);
+      const start = await is();
+      assert.deepEqual([start.shifts.length, start.lastImport], [2, null], 'older data loads with nothing to undo');
+      const pick = async (text, name = 'work rota.csv') => {
+        await ip.click('.tabbar [data-view=settings]');
+        await ip.click('[data-action=add-file]');
+        await ip.setInputFiles('#add-file', { name, mimeType: 'text/csv', buffer: Buffer.from(text) });
+        await ip.waitForSelector('[data-action=imp-go]');
+      };
+      await ip.click('.tabbar [data-view=settings]');
+      await ip.click('[data-action=add-file]');
+      await ishot('start');
+      const [dl] = await Promise.all([ip.waitForEvent('download'), ip.click('[data-action=csv-template]')]);
+      assert.match(fs.readFileSync(await dl.path(), 'utf8'), /^Date,Job,Shift type,Start,End,Break \(min\)/);
+      await ip.click('#sheet [data-action=close-sheet]');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+
+      const file = ['Date,Job,Shift type,Start,End,Break (min),Deliveries,Cash tips', '2026-12-01,Dominos,,17:00,22:00,,12,4.50', '02/12/2026,Dominos,Close,17:00,00:30,,8,', '2026-12-03,Dominos,Late,17:00,22:00,,,', '2026-12-20,Dominos,,11:00,16:00,,,', 'soon,Dominos,,17:00,22:00,,,'].join('\n');
+      await pick(file);
+      assert.ok(await ip.isDisabled('[data-action=imp-go]'), 'waits for an answer about "Late"');
+      await ip.selectOption('[data-change=imp-type]', 'none');
+      const table = await ip.textContent('#imp-counts');
+      assert.match(table, /New shifts2.*Already there0.*Clash with yours1.*Can't be added2/s);
+      assert.match(await ip.textContent('#imp-bad'), /Line 6.*Line 5.*shift you're on now/s);
+      await ishot('preview');
+      assert.equal((await is()).shifts.length, 2, 'nothing saved yet');
+      await ip.locator('.clash label', { hasText: 'Fill blanks' }).click();
+      if (SHOTS) await ip.locator('.clash').scrollIntoViewIfNeeded();
+      await ishot('clash');
+      assert.match(await ip.textContent('[data-action=imp-go]'), /Add 2 shifts and change 1/);
+      await ip.click('[data-action=imp-go]');
+      await until(ip, async () => window.workmate.state().shifts.length === 4);
+      let s = await is();
+      const s1 = s.shifts.find((x) => x.id === 's1');
+      assert.deepEqual([s1.delivery.count, s1.delivery.cashTips], [10, 4.5], 'only the blank was filled');
+      assert.deepEqual(s.shifts.find((x) => x.id === 'live'), start.shifts.find((x) => x.id === 'live'), 'the running shift is untouched');
+      assert.deepEqual(s.live, { shiftId: 'live' });
+      assert.equal(s.jobs.length, 1);
+
+      // Again: nothing new. Then undo from Settings, which survives a reload.
+      await ip.reload();
+      await ip.waitForFunction(() => window.workmate);
+      await pick(file);
+      await ip.selectOption('[data-change=imp-type]', 'none');
+      assert.match(await ip.textContent('#imp-counts'), /New shifts0.*Already there2/s);
+      assert.ok(await ip.isDisabled('[data-action=imp-go]'));
+      await ip.click('#sheet .btn[data-action=close-sheet]');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+      await ip.click('.tabbar [data-view=stats]');
+      await ip.click('[data-p=all]');
+      await ishot('list');
+      const added = s.shifts.find((x) => x.date === '2026-12-02');
+      await ip.click(`[data-action=edit-shift][data-id="${added.id}"]`);
+      assert.match(await ip.textContent('#shift-source'), /Added from work rota\.csv on 20 Dec 2026/);
+      await ip.click('#sheet .sheet-close');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+      await ip.click('.tabbar [data-view=settings]');
+      await ip.click('[data-action=undo-import]');
+      await until(ip, async () => window.workmate.state().shifts.length === 2);
+      s = await is();
+      assert.deepEqual(s.shifts, start.shifts, 'back exactly as it was');
+      assert.equal(await ip.isVisible('[data-action=undo-import]'), false);
+      await ip.click('[data-action=safety-copies]');
+      await ip.waitForSelector('text=Before adding shifts from a file');
+      await ictx.close();
+    });
+
     await check('light mode renders', async () => {
       await p.emulateMedia({ colorScheme: 'light' });
       await tab('home');

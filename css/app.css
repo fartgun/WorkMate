@@ -396,3 +396,7 @@ input::placeholder { color: color-mix(in srgb, var(--muted) 70%, transparent); }
 .plain-list { margin: 8px 0 16px; padding-left: 20px; display: grid; gap: 8px; }
 .plain-list li { line-height: 1.4; }
 a.btn { text-decoration: none; color: inherit; }
+.clash { background: var(--surface); border-radius: 14px; padding: 12px 14px 4px; margin: 0 0 12px; }
+.clash p { margin: 0 0 6px; }
+.clash .tbl td, .clash .tbl th { overflow-wrap: anywhere; }
+.clash .seg-ctl { margin: 10px 0; background: var(--surface-2); }

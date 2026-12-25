@@ -1,4 +1,4 @@
-import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
+import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, migrate, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
 import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
@@ -8,6 +8,7 @@ import { periodsBetween, payStreams, periodAmount, holidayPayItems, streamKey, s
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, driveBackupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
+import { readFile, planImport, planTotals, applyImport, undoImport, csvTemplate } from './importer.js';
 import { mileageRelief, taxablePay, estimateTaxBack, TAX_YEARS, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
 import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup, parseBackupName } from './drive.js';
 import {
@@ -139,7 +140,7 @@ function shiftRow(s, { showDate = true } = {}) {
   const sub = [s.allDay ? 'All day' : timeRange(s), state.jobs.length > 1 ? job?.name : null, job?.delivery && worked ? plural(p.deliveries, 'drop') : null].filter(Boolean).join(' · ');
   return `<button class="row" data-action="edit-shift" data-id="${s.id}" style="--c:${jobColor(s)}">
     ${showDate ? `<span class="datebox"><b>${d.getDate()}</b><small>${d.toLocaleDateString(undefined, { weekday: 'short' })}</small></span>` : '<span class="tick"></span>'}
-    <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
+    <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}${['added', 'replaced'].includes(s.importedFrom?.how) ? ' <span class="tag">from file</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
     ${s.off ? `<span class="type-ic sm">${typeIcon(tpl)}</span>` : `<span class="amt ${worked ? '' : 'planned'}">${money(p.total)}<small>${fmtHours(p.hours)}</small></span>`}
   </button>`;
 }
@@ -1134,6 +1135,8 @@ function viewSettings() {
       : '<button class="btn primary block" data-action="export-backup">Back up now</button>'}
       <button class="btn block" data-action="safety-copies">Safety copies (last 14 days)</button>
       <button class="btn block" data-action="import">Restore a backup file</button>
+      <button class="btn block" data-action="add-file">Add shifts from a file</button>
+      ${state.lastImport ? `<button class="btn ghost block" data-action="undo-import">${esc(undoImportText(state.lastImport))}</button>` : ''}
       ${driveOn() ? '<button class="link center-link" data-action="drive-off">Stop Google Drive backups</button>' : ''}
       <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
@@ -1285,6 +1288,115 @@ async function restoreData(data, label) {
   toast('Backup restored');
   return true;
 }
+
+// ---------- add shifts from a file ----------
+// Nothing is saved until the driver taps Add. See js/importer.js for how shifts are matched.
+const importSource = (s) => {
+  const f = s.importedFrom;
+  if (!f) return '';
+  const how = { added: 'Added from', replaced: 'Changed to match', filled: 'Blanks filled in from' }[f.how] || 'Added from';
+  return `${how} ${f.file}${f.at ? ` on ${fmtDate(new Date(f.at), { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}`;
+};
+const DIFF_LABELS = { job: 'Job', date: 'Date', kind: 'Kind', start: 'Start', end: 'End', type: 'Shift type', breakMins: 'Break (min)', paidHours: 'Hours paid', rate: 'Hourly rate', count: 'Drops', far: 'Far drops', miles: 'Distance', cashTips: 'Cash tips', cardTips: 'App tips', fees: 'Order pay', otherTips: 'Other tips', notes: 'Notes' };
+
+function addFileSheet() {
+  openSheet(`<p class="eyebrow">Your data</p><h2>Add shifts from a file</h2>
+    <p>This adds shifts to what's already here. Nothing is replaced, and you see what will happen before anything is saved.</p>
+    <ul class="plain-list">
+      <li>A <b>WorkMate backup</b> works as it is. Only its shifts are added, not its settings, pay ticks or holiday pay.</li>
+      <li>For shifts from work or a spreadsheet, fill in the <b>blank template</b> with one line per shift and save it as CSV.</li>
+    </ul>
+    <button class="btn primary block" data-action="pick-add-file">Choose a file</button>
+    <button class="btn block" data-action="csv-template">Download the blank template</button>
+    <p class="fine">Date, Start and End are needed. Dates can be 2026-07-04 or 04/07/2026. A shift past midnight goes on the day it started.</p>`);
+}
+
+async function openAddFile(file) {
+  try {
+    const parsed = readFile(await file.text(), migrate);
+    if (!parsed.items.length && !parsed.bad.length) throw new Error('There are no shifts in it');
+    ui.imp = { file: parsed, name: file.name, map: { jobs: {}, types: {} }, choices: {} };
+    importPreview();
+  } catch (e) {
+    alert(`Couldn't read ${file.name}: ${e.message}.`);
+  }
+}
+
+const planNow = () => planImport(state, ui.imp.file, ui.imp.map);
+
+function importPreview(keepScroll = false) {
+  const { name, choices } = ui.imp;
+  const plan = planNow();
+  const names = Object.fromEntries([...state.jobs, ...plan.newJobs].map((j) => [j.id, j]));
+  const types = Object.fromEntries([...state.templates, ...plan.newTypes].map((t) => [t.id, t]));
+  const show = (key, v) => {
+    if (v === undefined || v === null || v === '' || v === 0) return '<span class="muted">blank</span>';
+    if (key === 'job') return esc(names[v]?.name || 'Unknown job');
+    if (key === 'type') return esc(types[v]?.name || 'Unknown type');
+    if (key === 'date') return fmtDate(parseKey(v), { day: 'numeric', month: 'short', year: 'numeric' });
+    if (['rate', 'cashTips', 'cardTips', 'fees', 'otherTips'].includes(key)) return money(v);
+    return esc(v);
+  };
+  const day = (s) => fmtDate(parseKey(s.date), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const when = (s) => (s.allDay ? 'All day' : timeRange(s));
+  const line = (s) => `<li><b>${day(s)}</b> · ${esc(when(s))}${state.jobs.length + plan.newJobs.length > 1 ? ` · ${esc(names[s.jobId]?.name || '')}` : ''}</li>`;
+  const list = (items, n = 100) => `<ul class="plain-list">${items.slice(0, n).join('')}${items.length > n ? `<li>and ${items.length - n} more</li>` : ''}</ul>`;
+  const pickJob = (a) => field(a.name ? `Which job is "${esc(a.name)}"? (${plural(a.count, 'shift')})` : `Which job are these for? (${plural(a.count, 'shift')} with no job)`, `<select data-change="imp-job" data-key="${esc(a.key)}">
+      <option value="">Choose...</option>
+      ${state.jobs.map((j) => `<option value="${esc(j.id)}" ${a.pick === j.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}
+      <option value="new" ${a.pick === 'new' ? 'selected' : ''}>Add it as a new job</option>
+      <option value="skip" ${a.pick === 'skip' ? 'selected' : ''}>Leave these shifts out</option></select>`);
+  const pickType = (a) => field(`Which ${esc(a.job.name)} shift type is "${esc(a.name)}"? (${plural(a.count, 'shift')})`, `<select data-change="imp-type" data-key="${esc(a.key)}">
+      <option value="">Choose...</option>
+      ${state.templates.filter((t) => t.jobId === a.job.id).map((t) => `<option value="${esc(t.id)}" ${a.pick === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+      <option value="none" ${a.pick === 'none' ? 'selected' : ''}>No shift type</option>
+      ${a.canAdd ? `<option value="new" ${a.pick === 'new' ? 'selected' : ''}>Add it as a new type</option>` : ''}</select>`);
+  const clash = (c) => {
+    const how = choices[c.key] || 'mine';
+    const opt = (v, l) => `<label><input type="radio" name="c_${esc(c.key)}" value="${v}" data-change="imp-choice" data-key="${esc(c.key)}" ${how === v ? 'checked' : ''}><span>${l}</span></label>`;
+    return `<div class="clash"><p><b>${day(c.mine)}</b> · ${esc(when(c.mine))}</p>
+      <table class="tbl"><thead><tr><th></th><th>Yours</th><th>In the file</th></tr></thead><tbody>
+      ${c.diff.map((x) => `<tr><td>${x.key === 'miles' ? (unit() === 'km' ? 'Kilometres' : 'Miles') : DIFF_LABELS[x.key]}</td><td>${show(x.key, x.mine)}</td><td>${show(x.key, x.theirs)}</td></tr>`).join('')}
+      </tbody></table>
+      <div class="seg-ctl radio">${opt('mine', 'Keep mine')}${opt('theirs', 'Use theirs')}${opt('fill', 'Fill blanks')}</div></div>`;
+  };
+  const changes = plan.clashes.filter((c) => ['theirs', 'fill'].includes(choices[c.key])).length;
+  const totals = planTotals(state, plan);
+  const button = plan.waiting ? 'Answer the questions above first'
+    : plan.fresh.length || changes ? [plan.fresh.length ? `Add ${plural(plan.fresh.length, 'shift')}` : '', changes ? `${plan.fresh.length ? 'change' : 'Change'} ${changes}` : ''].filter(Boolean).join(' and ') : 'Nothing to add';
+  const top = keepScroll ? $sheet.querySelector('.sheet').scrollTop : 0;
+  openSheet(`<p class="eyebrow">Add shifts from a file</p><h2>Check before adding</h2>
+    <p class="fine">${esc(name)}. Nothing is saved yet.</p>
+    ${plan.askJobs.map(pickJob).join('')}
+    ${plan.askTypes.map(pickType).join('')}
+    ${plan.waiting ? '' : `<table class="tbl" id="imp-counts"><tbody>
+      <tr class="best"><td>New shifts</td><td>${plan.fresh.length}</td></tr>
+      <tr><td>Already there</td><td>${plan.same.length}</td></tr>
+      <tr><td>Clash with yours</td><td>${plan.clashes.length}</td></tr>
+      <tr><td>Can't be added</td><td>${plan.bad.length}</td></tr>
+      ${plan.left ? `<tr><td>Left out by you</td><td>${plan.left}</td></tr>` : ''}
+    </tbody></table>
+    ${plan.fresh.length ? `<p class="fine">The new shifts come to ${fmtHours(totals.hours)} and ${money(totals.total)}, using each job's pay rates on the day.${plan.ownRate ? ` ${plural(plan.ownRate, 'shift')} ${plan.ownRate === 1 ? 'has its' : 'have their'} own hourly rate in the file, which is kept.` : ''}</p>
+      ${plan.newJobs.length ? `<p class="callout">${icon('coin')} <span>${esc(plan.newJobs.map((j) => j.name).join(', '))} will be added as a new job. Check its pay rates afterwards.</span></p>` : ''}
+      <details><summary>See the new shifts</summary>${list(plan.fresh.map((f) => line(f.shift)))}</details>` : ''}
+    ${plan.bad.length ? `<h3 class="form-sec">Can't be added</h3><div id="imp-bad">${list(plan.bad.map((b) => `<li><b>${esc(b.row)}</b>: ${esc(b.why)}</li>`))}</div>` : ''}
+    ${plan.clashes.length ? `<h3 class="form-sec">Clashes</h3><p class="fine">These are already on your phone but the file says something different. Yours is kept unless you choose otherwise. Anything blank in the file never wipes yours.</p>${plan.clashes.map(clash).join('')}` : ''}`}
+    <button class="btn primary block" data-action="imp-go" ${plan.waiting || !(plan.fresh.length || changes) ? 'disabled' : ''}>${button}</button>
+    <button class="btn ghost block" data-action="close-sheet">Cancel</button>`);
+  $sheet.querySelector('.sheet').scrollTop = top;
+}
+
+async function undoLastImport() {
+  await snapshot('Before undoing added shifts', true);
+  let r;
+  update((st) => { r = undoImport(st); });
+  render();
+  toast(`${[r.removed ? `${plural(r.removed, 'shift')} taken out` : '', r.restored ? `${r.restored} put back as before` : '', r.kept ? `${r.kept} kept, as you've changed ${r.kept === 1 ? 'it' : 'them'} since` : ''].filter(Boolean).join(', ') || 'Nothing to undo'}`);
+}
+const undoImportText = (l) => {
+  const n = Object.keys(l.added).length;
+  return `Undo adding from ${l.file} (${[n ? plural(n, 'shift') : '', l.changed.length ? `${l.changed.length} changed` : ''].filter(Boolean).join(', ')})`;
+};
 
 // ---------- sheets / forms ----------
 // Closing waits for the slide-down before emptying the sheet. Opening another sheet in that
@@ -1617,6 +1729,7 @@ function shiftForm(s, date, quick = false) {
       ${field('Notes', `<textarea name="notes" rows="2">${esc(x.notes || '')}</textarea>`)}
       ${isNew ? field('Repeat weekly', `<select name="repeat">${[0, 1, 2, 3, 4, 6, 8, 12, 26].map((n) => `<option value="${n}">${n ? `for ${n} more week${n > 1 ? 's' : ''}` : "Don't repeat"}</option>`).join('')}</select>`) : ''}
       </div>
+      ${s?.importedFrom ? `<p class="fine" id="shift-source">${esc(importSource(s))}</p>` : ''}
       ${quick ? '<button type="button" class="link" data-action="expand-form">Change times or notes</button>' : ''}
       <button class="btn primary block" type="submit">Save</button>
       ${quick ? `<button class="btn ghost block" type="button" data-action="skip-details" data-id="${s.id}">I didn't work this one</button>` : ''}
@@ -2345,6 +2458,30 @@ const actions = {
     }
   },
   import: () => document.getElementById('import-file').click(),
+  'add-file': () => addFileSheet(),
+  'pick-add-file': () => document.getElementById('add-file').click(),
+  'csv-template': () => download('workmate-blank-template.csv', csvTemplate(), 'text/csv'),
+  'imp-go': async (el) => {
+    if (!ui.imp) return;
+    el.disabled = true;
+    await snapshot('Before adding shifts from a file', true);
+    // Worked out again from what's saved now, in case a shift was finished while the preview was open.
+    const plan = planNow();
+    if (plan.waiting) return importPreview(true);
+    let r;
+    update((st) => { r = applyImport(st, plan, ui.imp.choices, { file: ui.imp.name, kind: ui.imp.file.kind }); });
+    ui.imp = null;
+    closeSheet();
+    render();
+    toast([r.added ? `${plural(r.added, 'shift')} added` : '', r.changed ? `${r.changed} changed` : ''].filter(Boolean).join(', ') || 'Nothing added', r.added || r.changed ? { label: 'Undo', fn: undoLastImport } : undefined);
+    if (driveOn() && (r.added || r.changed)) {
+      driveDue();
+      driveBackup({ quiet: true });
+    }
+  },
+  'undo-import': () => {
+    if (confirm(`${undoImportText(state.lastImport)}? Shifts you've changed since are kept.`)) undoLastImport();
+  },
   reset: async () => {
     if (!confirm('Erase ALL WorkMate data on this phone? Save a backup first if unsure.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
@@ -2404,6 +2541,15 @@ document.addEventListener('change', (e) => {
       break;
     case 'holiday-pay-job':
       holidayPaySheet(null, el.value);
+      break;
+    case 'imp-job':
+    case 'imp-type':
+      ui.imp.map[el.dataset.change === 'imp-job' ? 'jobs' : 'types'][el.dataset.key] = el.value || undefined;
+      importPreview(true);
+      break;
+    case 'imp-choice':
+      ui.imp.choices[el.dataset.key] = el.value;
+      importPreview(true);
       break;
     case 'mileage-year':
       mileageTaxSheet(num(el.value));
@@ -2477,6 +2623,12 @@ document.addEventListener('change', (e) => {
       render();
       break;
   }
+});
+
+document.getElementById('add-file').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) openAddFile(file);
 });
 
 document.getElementById('import-file').addEventListener('change', async (e) => {
