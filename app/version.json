@@ -1,9 +1,10 @@
 {
-  "versionCode": 7,
-  "versionName": "1.1.0",
+  "versionCode": 9,
+  "versionName": "1.1.2",
   "apk": "https://raw.githubusercontent.com/fartgun/WorkMate/main/app/WorkMate.apk",
   "notes": [
     "Holiday: track your allowance, book time off and put holiday pay on the right payday",
+    "Say what a day off pays, and holiday pay is added for each day you book",
     "Mileage tax back is now an honest estimate: it never shows more than the tax you've paid",
     "Add past shifts from a file without replacing the ones you have",
     "All-day paid shifts no longer count as 24 hours",
