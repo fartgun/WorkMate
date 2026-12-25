@@ -171,13 +171,21 @@ function migrateTemplate(t) {
   return swap && t.icon === swap[0] ? { ...t, icon: swap[1] } : t;
 }
 
+// Backups made before December 2026 don't say whether a Google Drive backup is due (`due`: when it
+// became due, or null) or whether Google needs a tap first.
+function migrateDrive(settings) {
+  const v = settings.drive;
+  if (!v || typeof v !== 'object') return settings;
+  return { ...settings, drive: { ...v, due: typeof v.due === 'string' ? v.due : null, needsTap: v.needsTap === true } };
+}
+
 export function migrate(data) {
   const d = defaults();
   const out = {
     ...d,
     ...data,
     version: SCHEMA,
-    settings: { ...d.settings, ...(data?.settings || {}) },
+    settings: migrateDrive({ ...d.settings, ...(data?.settings || {}) }),
     jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
     templates: Array.isArray(data?.templates) ? data.templates.map(migrateTemplate) : [],
     shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) : [],

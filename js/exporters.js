@@ -2,6 +2,7 @@
 import { state, jobById, templateById } from './store.js';
 import { shiftPay, shiftTimes } from './calc.js';
 import { mileageRelief, taxYearLabel, VEHICLE_NAMES } from './tax.js';
+import { isNative } from './native.js';
 import { pad, round2, todayKey } from './util.js';
 
 const csvCell = (v) => {
@@ -77,3 +78,5 @@ export function backupJson() {
 }
 
 export const backupName = () => `workmate-backup-${todayKey()}.json`;
+// The Android app's copies in Google Drive have their own name, so they never overwrite the web version's.
+export const driveBackupName = () => (isNative ? `workmate-backup-app-${todayKey()}.json` : backupName());

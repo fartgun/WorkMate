@@ -20,3 +20,6 @@ export const nativeTakeLaunchWrap = async () => (await call('takeLaunchWrap'))?.
 export const nativeShareFile = (name, text, mime, title) => call('shareFile', { name, text, mime, title });
 export const nativeAppInfo = () => call('appInfo');
 export const nativeInstallUpdate = (url) => call('installUpdate', { url });
+// A Google Drive pass from Android: { token }, { needsTap }, { cancelled } or { refused }.
+export const nativeDriveToken = ({ tap = false, choose = false } = {}) => call('driveToken', { tap, choose });
+export const nativeDriveForget = (token) => call('driveForget', { token });

@@ -42,8 +42,10 @@
 
     <!-- Permissions -->
 
-    <!-- For checking for updates, and later Google Drive backups. There is no WorkMate server. -->
+    <!-- For checking for updates, and Google Drive backups if you turn them on. There is no WorkMate server. -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Knowing when the signal is back, to send a backup that is due. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- The "On shift" notification (Android 13+ asks first). -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- A short buzz when a drop is logged. -->
