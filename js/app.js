@@ -2,8 +2,9 @@ import { state, update, save, onChange, onSaved, takeQueued, jobById, templateBy
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
 import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
-import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit } from './calc.js';
-import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
+import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit, needsPaidHours } from './calc.js';
+import { holidayYear, previousYear, allowanceFor, withAllowance, isLeave, leaveAmount, holidaySummary, leaveRuns, leaveWarnings, holidayPayAmount } from './holiday.js';
+import { periodsBetween, payStreams, periodAmount, holidayPayItems, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, driveBackupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
@@ -175,10 +176,11 @@ function payItems(fromKey, toKey) {
       }
     }
   }
+  items.push(...holidayPayItems(state.holidayPay, jobsById(), fromKey, toKey));
   return items.sort((a, b) => a.period.payday.localeCompare(b.period.payday));
 }
 
-const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length);
+const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length) || !!state.holidayPay?.length;
 
 // ---------- HOME ----------
 function greeting() {
@@ -222,6 +224,17 @@ function viewHome() {
       ${icon('arrow')}
     </button>`;
   }
+
+  const noHours = missingPaidHours();
+  if (noHours.length && !live) {
+    const old = noHours.filter((s) => s.was24).length;
+    html += `<button class="nudge" data-action="paid-hours">
+      ${icon('pen')}
+      <span class="grow"><b>${noHours.length === 1 ? 'One all-day shift needs its hours' : `${noHours.length} all-day shifts need their hours`}</b><small>${old ? 'Used to count as 24 hours. Tap to see what changed' : 'Counted as 0 hours until you add them'}</small></span>
+      ${icon('arrow')}
+    </button>`;
+  }
+  if (!live) html += holidayNudges();
 
   const unwrapped = state.shifts.filter((x) => x.wrapPending && x.actualEnd).sort((a, b) => b.actualEnd.localeCompare(a.actualEnd))[0];
   if (unwrapped && !live) {
@@ -381,6 +394,7 @@ function viewCalendar() {
       <div><b>${moneyRound(sum.tips)}</b><small>tips</small></div>
     </div>
     <p class="fine">Includes planned shifts. <i class="payday">£</i> marks a payday.</p>
+    ${holidayBlock()}
     <button class="btn ghost block" data-action="sync-calendar">Send shifts to phone calendar</button>`;
 }
 
@@ -482,12 +496,284 @@ function togglePaint(key, cell) {
     update((st) => (st.shifts = st.shifts.filter((s) => s !== existing)));
   } else {
     update((st) => st.shifts.push(shiftFromTemplate(t, key)));
+    if (t.off && t.holiday) leaveAdded(t.jobId, [key]);
     navigator.vibrate?.(10);
   }
   document.querySelector(`[data-date="${key}"]`)?.classList.add('pop');
 }
 
-const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins), ...(t.allDay ? { allDay: true } : {}), ...(t.off ? { off: true } : {}) });
+const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins), ...typeFields(t) });
+// What a shift takes from its type besides the times.
+const typeFields = (t) => ({ ...(t.allDay ? { allDay: true } : {}), ...(t.off ? { off: true } : {}), ...(t.off && t.holiday ? { holiday: true } : {}), ...(t.allDay && !t.off && t.paidHours !== undefined ? { paidHours: t.paidHours } : {}) });
+
+// ---------- HOLIDAY ----------
+const tracksHoliday = (job) => !!job?.holiday?.yearEnd;
+const amountText = (n, u) => `${round2(n)} ${u === 'hours' ? 'hour' : 'day'}${round2(n) === 1 ? '' : 's'}`;
+const shortDay = (key) => fmtDate(parseKey(key), { day: 'numeric', month: 'short' });
+const spanText = (from, to) => (from === to ? fmtDate(parseKey(from)) : `${fmtDate(parseKey(from))} – ${fmtDate(parseKey(to))}`);
+const leaveType = (jobId) => state.templates.find((t) => t.jobId === jobId && t.off && t.holiday);
+
+function warningText(w, job) {
+  if (w.type === 'over') return `That's ${amountText(w.by, job.holiday.unit)} more than you have for the holiday year ending ${shortDay(w.end)}.`;
+  if (w.type === 'run') return `That's ${plural(w.days, 'day')} in one go. The most is ${w.max}.`;
+  if (w.type === 'period') return `That's ${plural(w.days, 'day')} within ${plural(w.months, 'month')}. The most is ${w.max}.`;
+  return `Holiday isn't allowed on ${fmtDate(parseKey(w.date))}${w.note ? ` (${w.note})` : ''}.`;
+}
+
+// Leave can also be added from the calendar and the shift form. It always saves; this only says what to check.
+function leaveAdded(jobId, dates) {
+  const job = jobById(jobId);
+  const w = leaveWarnings(dates, state.shifts, job, todayKey());
+  if (w.length) toast(`Added, but check: ${warningText(w[0], job)}`, { label: 'Holiday', fn: () => holidaySheet(job.id) });
+}
+
+const resetSoon = (job, sum) => sum.left > 0 && sum.daysToReset <= num(job.holiday.warnDays, 60);
+const resetText = (sum) => `${sum.daysToReset === 1 ? 'Resets tomorrow' : `Resets in ${sum.daysToReset} days`}, on ${fmtDate(addDays(parseKey(sum.end), 1), { day: 'numeric', month: 'long' })}`;
+
+function holidayNudges() {
+  return state.jobs.filter(tracksHoliday).map((job) => {
+    const sum = holidaySummary(state.shifts, job, todayKey());
+    if (!resetSoon(job, sum)) return '';
+    return `<button class="nudge subtle" data-action="holiday" data-id="${job.id}">${iconSvg('palm')}<span class="grow"><b>${amountText(sum.left, sum.unit)} of holiday left to book</b><small>${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}${resetText(sum)}</small></span>${icon('arrow')}</button>`;
+  }).join('');
+}
+
+function holidayBlock() {
+  if (!state.jobs.length) return '';
+  return `<section class="block" id="holiday-block"><div class="block-head"><h2>Holiday</h2></div>
+    ${state.jobs.map((job) => {
+      if (!tracksHoliday(job)) return `<button class="row" data-action="holiday-settings" data-id="${job.id}" style="--c:${job.color}"><span class="tick"></span><span class="grow"><span class="title">Track your holiday</span><span class="sub">${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}days taken, booked and left</span></span><span class="chev">›</span></button>`;
+      const sum = holidaySummary(state.shifts, job, todayKey());
+      return `<button class="row" data-action="holiday" data-id="${job.id}" style="--c:${job.color}"><span class="tick"></span><span class="grow"><span class="title">${sum.left === null ? 'Holiday' : sum.left < 0 ? `${amountText(-sum.left, sum.unit)} over` : `${amountText(sum.left, sum.unit)} left`}</span><span class="sub">${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}${resetText(sum)}</span></span><span class="chev">›</span></button>`;
+    }).join('')}
+  </section>`;
+}
+
+function holidaySheet(jobId, yearEndKey) {
+  const job = jobById(jobId);
+  if (!tracksHoliday(job)) return holidaySettings(jobId);
+  const h = job.holiday;
+  const today = todayKey();
+  const thisYear = holidayYear(h.yearEnd, today);
+  const year = yearEndKey ? holidayYear(h.yearEnd, yearEndKey) : thisYear;
+  const sum = holidaySummary(state.shifts, job, today, year);
+  const current = year.end === thisYear.end;
+  const prev = previousYear(h.yearEnd, year);
+  const last = holidaySummary(state.shifts, job, today, prev);
+  const runs = leaveRuns(state.shifts.filter((s) => s.date >= year.start && s.date <= year.end), job);
+  const paid = (state.holidayPay || []).filter((e) => e.jobId === job.id && e.date >= year.start && e.date <= year.end).sort((a, b) => a.date.localeCompare(b.date));
+  // Every year with something in it, plus next year for booking ahead.
+  const ends = new Set([thisYear.end, year.end, holidayYear(h.yearEnd, dateKey(addDays(parseKey(thisYear.end), 1))).end]);
+  for (const s of state.shifts) if (isLeave(s, job)) ends.add(holidayYear(h.yearEnd, s.date).end);
+  for (const a of h.allowances || []) if (a.from <= today) ends.add(holidayYear(h.yearEnd, a.from).end);
+  const u = sum.unit;
+  openSheet(`<p class="eyebrow">Holiday${state.jobs.length > 1 ? ` · ${esc(job.name)}` : ''}</p>
+    <h2>${sum.left === null ? 'No allowance set' : sum.left < 0 ? `${amountText(-sum.left, u)} over` : `${amountText(sum.left, u)} left`}</h2>
+    ${field('Holiday year', `<select data-change="holiday-year" data-id="${job.id}">${[...ends].sort().reverse().map((e) => { const y = holidayYear(h.yearEnd, e); return `<option value="${e}" ${e === year.end ? 'selected' : ''}>${shortDay(y.start)} ${y.start.slice(0, 4)} – ${shortDay(e)} ${e.slice(0, 4)}${e === thisYear.end ? ' (this one)' : ''}</option>`; }).join('')}</select>`)}
+    <table class="tbl" id="holiday-sum"><tbody>
+      ${sum.total === null ? '' : `<tr><td>Allowance</td><td>${amountText(sum.allowance, u)}</td></tr>${sum.carried ? `<tr><td>Carried over</td><td>${amountText(sum.carried, u)}</td></tr>` : ''}`}
+      <tr><td>Taken</td><td>${amountText(sum.taken, u)}</td></tr>
+      <tr><td>Booked</td><td>${amountText(sum.booked, u)}</td></tr>
+      ${sum.left === null ? '' : `<tr class="best"><td>Left</td><td>${amountText(sum.left, u)}</td></tr>`}
+      ${current ? `<tr><td>Until it resets</td><td>${plural(sum.daysToReset, 'day')}</td></tr>` : ''}
+    </tbody></table>
+    ${current && resetSoon(job, sum) ? `<p class="callout">${iconSvg('palm')} <span>You still have holiday left. ${resetText(sum)}, and it won't carry over unless your work agrees.</span></p>` : ''}
+    <button class="btn primary block" data-action="book-leave" data-id="${job.id}">Book time off</button>
+    <button class="btn block" data-action="holiday-pay" data-job="${job.id}">Add holiday pay</button>
+    <h3 class="form-sec">Time off</h3>
+    ${runs.length ? runs.map((r) => `<button class="row" data-action="edit-leave" data-id="${job.id}" data-from="${r.from}" data-to="${r.to}" data-year="${year.end}"><span class="grow"><span class="title">${spanText(r.from, r.to)}</span><span class="sub">${amountText(r.amount, u)} off your allowance${r.to <= today ? ' · taken' : r.from > today ? ' · booked' : ' · now'}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">Nothing in this holiday year.</p>'}
+    ${paid.length ? `<h3 class="form-sec">Holiday pay</h3>${paid.map((e) => `<button class="row" data-action="holiday-pay" data-id="${e.id}"><span class="grow"><span class="title">${money(holidayPayAmount(e, job))}</span><span class="sub">paid ${fmtDate(parseKey(e.date))}${e.note ? ` · ${esc(e.note)}` : ''}</span></span><span class="chev">›</span></button>`).join('')}` : ''}
+    ${sum.total !== null && year.end >= thisYear.end ? `<form data-form="carry" data-id="${job.id}" data-year="${year.end}">
+      <h3 class="form-sec">Carried over</h3>
+      <p class="fine">Nothing carries over by itself.${last.left > 0 ? ` You had ${amountText(last.left, u)} left in the year before.` : ''} If your work lets you bring some into this year, put it here.</p>
+      <div class="two">${field(u === 'hours' ? 'Hours' : 'Days', `<input name="carry" type="number" inputmode="decimal" step="any" min="0" value="${sum.carried || ''}" placeholder="0">`)}<button class="btn block" type="submit">Save</button></div>
+    </form>` : ''}
+    <button class="link center-link" data-action="holiday-settings" data-id="${job.id}">Holiday settings</button>`);
+}
+
+const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(2024, i, 1).toLocaleDateString(undefined, { month: 'long' }));
+const blockedRow = (b = {}) => `<div class="rc-row">
+  ${field('From', `<input type="date" name="bl_from" value="${b.from || ''}">`)}
+  ${field('To', `<input type="date" name="bl_to" value="${b.to || ''}">`)}
+  ${field('Note', `<input name="bl_note" value="${esc(b.note || '')}" placeholder="e.g. Christmas">`, 'wide')}
+  <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
+</div>`;
+
+function holidaySettings(jobId) {
+  const job = jobById(jobId);
+  const h = job.holiday || {};
+  const [m, d] = (h.yearEnd || '12-31').split('-').map(Number);
+  const allowance = h.yearEnd ? allowanceFor(h, holidayYear(h.yearEnd, todayKey())) : null;
+  const work = h.workDays || [1, 2, 3, 4, 5];
+  const opt = (name, v, ph) => `<input name="${name}" type="number" inputmode="decimal" step="any" min="0" value="${v ?? ''}" placeholder="${ph}">`;
+  openSheet(`<p class="eyebrow">Holiday settings</p><h2>${esc(job.name)}</h2>
+    <form data-form="holiday" data-id="${job.id}">
+      <p class="fine">Your contract, payslip or manager can tell you these.</p>
+      <div class="two">
+        ${field('Holiday year ends on', `<input name="endDay" type="number" inputmode="numeric" min="1" max="31" required value="${d}">`)}
+        ${field('of', `<select name="endMonth">${MONTHS.map((x, i) => `<option value="${i + 1}" ${i + 1 === m ? 'selected' : ''}>${x}</option>`).join('')}</select>`)}
+      </div>
+      <div class="two">
+        ${field('Allowance for the year', `<input name="allowance" type="number" inputmode="decimal" step="any" min="0" required value="${allowance ?? ''}">`)}
+        ${field('Counted in', `<select name="unit"><option value="days" ${h.unit === 'hours' ? '' : 'selected'}>Days</option><option value="hours" ${h.unit === 'hours' ? 'selected' : ''}>Hours</option></select>`)}
+      </div>
+      <div data-hours-only>${field('Hours a day off uses', opt('hoursPerDay', h.hoursPerDay, 'e.g. 8'))}</div>
+      ${field('A week off uses', `<select name="count"><option value="all" ${h.count === 'working' ? '' : 'selected'}>All 7 days</option><option value="working" ${h.count === 'working' ? 'selected' : ''}>Only the days I'd normally work</option></select>`)}
+      <div data-working-only>${field('Days you normally work', `<div class="seg">${weekdayNames(1, 'narrow').map((n, i) => `<label><input type="checkbox" name="workDay" value="${(i + 1) % 7}" ${work.includes((i + 1) % 7) ? 'checked' : ''}><span>${n}</span></label>`).join('')}</div>`)}</div>
+      <p class="fine">Not sure? Ask at work. You can change this later and the days left are worked out again.</p>
+      <h3 class="form-sec">Rules at work (optional)</h3>
+      <p class="fine">WorkMate warns you about these but never stops you booking.</p>
+      <div class="two">
+        ${field('Most days in one go', opt('maxRun', h.maxRun, 'no limit'))}
+        ${field('Warn before the reset', opt('warnDays', h.warnDays, '60 days'))}
+      </div>
+      <div class="two">
+        ${field('Most days', opt('maxInPeriod', h.maxInPeriod, 'no limit'))}
+        ${field('within this many months', `<input name="periodMonths" type="number" inputmode="numeric" step="1" min="1" max="12" value="${h.periodMonths ?? ''}" placeholder="e.g. 3">`)}
+      </div>
+      <h3 class="form-sec">Dates when holiday isn't allowed</h3>
+      <div id="bl-list">${(h.blocked || []).map(blockedRow).join('')}</div>
+      <button type="button" class="btn ghost block" data-action="bl-add">+ Add dates</button>
+      <button class="btn primary block" type="submit">Save</button>
+      ${h.yearEnd ? `<button class="btn danger-ghost block" type="button" data-action="holiday-off" data-id="${job.id}">Stop tracking holiday</button>` : ''}
+    </form>`);
+  refreshHolidayForm($sheetBody.querySelector('form'));
+}
+
+function refreshHolidayForm(form) {
+  form.querySelector('[data-hours-only]').hidden = form.unit.value !== 'hours';
+  form.querySelector('[data-working-only]').hidden = form.count.value !== 'working';
+}
+
+function bookLeaveSheet(jobId) {
+  const job = jobById(jobId);
+  const tomorrow = dateKey(addDays(new Date(), 1));
+  openSheet(`<p class="eyebrow">Holiday</p><h2>Book time off</h2>
+    <form data-form="leave" data-id="${job.id}">
+      <div class="two">
+        ${field('First day off', `<input name="from" type="date" required value="${tomorrow}">`)}
+        ${field('Last day off', `<input name="to" type="date" required value="${tomorrow}">`)}
+      </div>
+      ${field(`${job.holiday.unit === 'hours' ? 'Hours' : 'Days'} off your allowance`, '<input name="amount" type="number" inputmode="decimal" step="any" min="0">')}
+      <div id="leave-check"></div>
+      <button class="btn primary block" type="submit">Add to my calendar</button>
+      <p class="fine">This only keeps track for you. You still need to ask your work for the time off.</p>
+    </form>`);
+  refreshLeaveForm($sheetBody.querySelector('form'), true);
+}
+
+// The days in the booking form that aren't already leave, as shifts ready to add.
+function leaveDraft(form) {
+  const job = jobById(form.dataset.id);
+  const { from, to } = Object.fromEntries(new FormData(form));
+  if (!from || !to || to < from || dayKeys(from, to).length > 366) return null;
+  const have = new Set(state.shifts.filter((s) => isLeave(s, job)).map((s) => s.date));
+  const days = dayKeys(from, to);
+  const auto = days.filter((k) => !have.has(k)).map((date) => ({ id: uid(), jobId: job.id, date, start: '09:00', end: '17:00', breakMins: 0, allDay: true, off: true, holiday: true }));
+  const usual = round2(auto.reduce((a, s) => a + leaveAmount(s, job), 0));
+  return { job, days, auto, usual };
+}
+
+// A total typed in by hand is shared out over the days that count (or all of them if none do).
+function withTotal(draft, total) {
+  if (total === '' || round2(num(total)) === draft.usual) return draft.auto;
+  const counted = draft.auto.filter((s) => leaveAmount(s, draft.job) > 0);
+  const over = counted.length ? counted : draft.auto;
+  return draft.auto.map((s) => ({ ...s, leave: over.includes(s) ? num(total) / over.length : 0 }));
+}
+
+function refreshLeaveForm(form, datesChanged) {
+  const box = form.querySelector('#leave-check');
+  const draft = leaveDraft(form);
+  form.querySelector('[type=submit]').disabled = !draft?.auto.length;
+  if (!draft) {
+    box.innerHTML = '<p class="callout"><span>The last day can\'t be before the first day.</span></p>';
+    return;
+  }
+  if (datesChanged) form.amount.value = draft.usual;
+  const list = withTotal(draft, form.amount.value);
+  const all = [...state.shifts, ...list];
+  const warn = leaveWarnings(list.map((s) => s.date), all, draft.job, todayKey());
+  const clash = state.shifts.filter((s) => s.jobId === draft.job.id && !s.off && draft.days.includes(s.date) && !s.actualStart);
+  const sum = holidaySummary(all, draft.job, todayKey(), holidayYear(draft.job.holiday.yearEnd, form.from.value));
+  box.innerHTML = `${draft.auto.length < draft.days.length ? `<p class="fine">${plural(draft.days.length - draft.auto.length, 'day')} already booked off, so ${draft.days.length - draft.auto.length === 1 ? "it won't" : "they won't"} be added twice.</p>` : ''}
+    ${warn.map((w) => `<p class="callout warn">${icon('flame')} <span>${esc(warningText(w, draft.job))}</span></p>`).join('')}
+    ${clash.length ? `<p class="callout">${icon('pen')} <span>You have ${plural(clash.length, 'shift')} on your calendar in these dates, first on ${fmtDate(parseKey(clash.map((s) => s.date).sort()[0]))}. ${clash.length === 1 ? 'It stays' : 'They stay'} until you delete ${clash.length === 1 ? 'it' : 'them'}.</span></p>` : ''}
+    ${sum.left === null ? '' : `<p class="fine">Leaves you with ${sum.left < 0 ? `${amountText(-sum.left, sum.unit)} over` : amountText(sum.left, sum.unit)} for the year ending ${shortDay(sum.end)}.</p>`}`;
+}
+
+function editLeaveSheet(jobId, from, to, year) {
+  const job = jobById(jobId);
+  const list = state.shifts.filter((s) => isLeave(s, job) && s.date >= from && s.date <= to).sort((a, b) => a.date.localeCompare(b.date));
+  openSheet(`<p class="eyebrow">Time off</p><h2>${spanText(from, to)}</h2>
+    <form data-form="edit-leave" data-id="${job.id}" data-year="${year}">
+      <p class="fine">How much each day takes off your allowance, in ${job.holiday.unit === 'hours' ? 'hours' : 'days'}. Clear a box to go back to the usual amount.</p>
+      ${list.map((s) => field(fmtDate(parseKey(s.date), { weekday: 'long', day: 'numeric', month: 'long' }), `<input name="d_${s.id}" type="number" inputmode="decimal" step="any" min="0" value="${s.leave === undefined ? '' : round2(num(s.leave))}" placeholder="${round2(leaveAmount({ ...s, leave: undefined }, job))}">`)).join('')}
+      <button class="btn primary block" type="submit">Save</button>
+      <button class="btn danger-ghost block" type="button" data-action="delete-leave" data-id="${job.id}" data-from="${from}" data-to="${to}" data-year="${year}">Remove this time off</button>
+    </form>`);
+}
+
+// Holiday pay goes on a payday, not on the days off: it's often paid weeks later, when you're back at work.
+function holidayPaySheet(entry, jobId) {
+  const job = jobById(entry?.jobId || jobId) || state.jobs[0];
+  const wage = payStreams(job).find((x) => x.key === 'wage');
+  const today = todayKey();
+  const days = wage ? periodsBetween(wage.schedule, addDays(new Date(), -190), addDays(new Date(), 100)).map((x) => x.payday) : [];
+  const date = entry?.date || days.find((k) => k >= today) || today;
+  const other = !days.includes(date);
+  openSheet(`<p class="eyebrow">Holiday pay</p><h2>${entry ? 'Edit holiday pay' : 'Add holiday pay'}</h2>
+    <form data-form="holiday-pay" data-id="${entry?.id || ''}">
+      ${state.jobs.length > 1 ? field('Job', `<select name="jobId" ${entry ? '' : 'data-change="holiday-pay-job"'}>${state.jobs.map((j) => `<option value="${j.id}" ${j.id === job.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`) : `<input type="hidden" name="jobId" value="${job.id}">`}
+      ${field('Payday it lands on', `<select name="payday">${days.map((k) => `<option value="${k}" ${k === date ? 'selected' : ''}>${fmtDate(parseKey(k), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}${k >= today && k === days.find((x) => x >= today) ? ' (next)' : ''}</option>`).join('')}<option value="" ${other ? 'selected' : ''}>Another date</option></select>`)}
+      <div data-other-date ${other ? '' : 'hidden'}>${field('Date', `<input name="date" type="date" value="${date}">`)}</div>
+      <div class="two">
+        ${field('Amount before tax', moneyInput('amount', entry?.amount))}
+        ${field('or hours paid', `<input name="hours" type="number" inputmode="decimal" step="any" min="0" value="${entry?.hours ?? ''}">`)}
+      </div>
+      ${field('Hourly rate for those hours', moneyInput('rate', entry?.rate, 'usual'))}
+      <p class="preview" data-preview></p>
+      ${field('Note', `<input name="note" value="${esc(entry?.note || '')}" placeholder="e.g. week off in August">`)}
+      <p class="fine">Use the amount on your payslip if you have it. Holiday pay is often an average of past weeks, so it may not match your usual rate. It's kept apart from wages and doesn't change your hours or hourly rate.</p>
+      <button class="btn primary block" type="submit">Save</button>
+      ${entry ? `<button class="btn danger-ghost block" type="button" data-action="delete-holiday-pay" data-id="${entry.id}">Delete</button>` : ''}
+    </form>`);
+  refreshHolidayPayForm($sheetBody.querySelector('form'));
+}
+
+function readHolidayPay(form) {
+  const f = Object.fromEntries(new FormData(form));
+  const opt = (v) => (v === '' || v === undefined ? undefined : num(v));
+  return { jobId: f.jobId, date: f.payday || f.date, amount: opt(f.amount), hours: opt(f.hours), rate: opt(f.rate), note: (f.note || '').trim() || undefined };
+}
+
+function refreshHolidayPayForm(form) {
+  form.querySelector('[data-other-date]').hidden = !!form.payday.value;
+  const e = readHolidayPay(form);
+  const v = e.date ? holidayPayAmount(e, jobById(e.jobId)) : 0;
+  form.querySelector('[data-preview]').innerHTML = v ? `<b>${money(v)}</b> holiday pay on <b>${fmtDate(parseKey(e.date))}</b>` : 'Put in the amount or the hours.';
+}
+
+// ---------- all-day shifts with no paid hours ----------
+const missingPaidHours = () => state.shifts.filter(needsPaidHours).sort((a, b) => a.date.localeCompare(b.date));
+
+function paidHoursSheet() {
+  const list = missingPaidHours();
+  if (!list.length) return closeSheet();
+  const old = list.filter((s) => s.was24);
+  openSheet(`<p class="eyebrow">All-day shifts</p><h2>How many hours were paid?</h2>
+    ${old.length ? `<p class="callout">${icon('pen')} <span>WorkMate used to count these as 24 hours a day, which was wrong. ${old.length === 1 ? 'The one' : `The ${old.length}`} marked below now count${old.length === 1 ? 's' : ''} as 0 until you fill in the hours, so your totals have moved.</span></p>` : '<p class="fine">All-day shifts count as 0 hours until you say how many are paid.</p>'}
+    <form data-form="paid-hours">
+      ${list.map((s) => {
+        const job = jobById(s.jobId);
+        const was = s.was24 ? Math.max(0, 24 - num(s.breakMins) / 60) : 0;
+        const rate = shiftPay(s, job).rate;
+        return field(`${fmtDate(parseKey(s.date), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · ${esc(templateById(s.templateId)?.name || job?.name || 'Shift')}${was ? ` <small>was ${fmtHours(was)}, ${money(was * rate)}</small>` : ''}`, `<input name="h_${s.id}" type="number" inputmode="decimal" step="any" min="0" max="24" placeholder="hours paid">`);
+      }).join('')}
+      <p class="fine">Was it holiday or sick leave? Leave it empty, then open the shift and change its type to Annual leave or Sick.</p>
+      <button class="btn primary block" type="submit">Save</button>
+    </form>`);
+}
 
 // ---------- PAY ----------
 function viewPay() {
@@ -513,8 +799,8 @@ function viewPay() {
     return `<article class="pay-card" style="--c:${x.stream.job.color}">
       <div class="pc-head">
         <span class="datebox"><b>${parseKey(x.period.payday).getDate()}</b><small>${parseKey(x.period.payday).toLocaleDateString(undefined, { month: 'short' })}</small></span>
-        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}</small></span>
-        <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
+        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}${x.entry ? `${x.entry.note ? esc(x.entry.note) : 'separate from wages'} · <button class="link" data-action="holiday-pay" data-id="${x.entry.id}">Edit</button>` : `work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}`}</small></span>
+        <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : x.entry ? '' : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
       </div>
       ${isPast ? `<label class="got">Actually got <input type="number" inputmode="decimal" step="0.01" placeholder="${round2(x.amt.worked)}" value="${got ?? ''}" data-change="received" data-key="${x.key}">
         ${diff === null ? '' : Math.abs(diff) < 0.01 ? '<span class="tag ok">spot on</span>' : `<span class="tag ${diff < 0 ? 'bad' : 'ok'}">${diff > 0 ? '+' : ''}${money(diff)}</span>`}</label>` : ''}
@@ -526,7 +812,8 @@ function viewPay() {
       <p class="muted">${next ? `${fmtDate(parseKey(next.period.payday), { weekday: 'long', day: 'numeric', month: 'long' })} · ${sameDay.map((x) => esc(streamLabel(x.stream))).join(' & ')}` : ''}${nextPlanned ? `<br>+ ${money(nextPlanned)} more if you work your planned shifts` : ''}</p>
     </header>
     <section class="block"><div class="block-head"><h2>Coming in</h2></div>
-      ${upcoming.slice(0, 8).map((x) => card(x, false)).join('')}
+      ${upcoming.slice(0, 8).map((x) => card(x, false)).join('') || '<p class="empty">Nothing coming up.</p>'}
+      <button class="btn ghost block" data-action="holiday-pay">Add holiday pay</button>
     </section>
     ${past.length ? `<section class="block"><div class="block-head"><h2>Already paid</h2></div>
       <p class="fine">Pop in what actually landed in your bank to check you were paid right.</p>
@@ -588,6 +875,8 @@ function viewStats() {
   if (ui.statsJob !== 'all') inRange = inRange.filter((s) => s.jobId === ui.statsJob);
   const worked = inRange.filter((s) => isWorked(s));
   const sum = summarize(worked, jobsMap);
+  // Shown on its own: holiday pay isn't in the totals, so it can't change hours or hourly rates.
+  const holidayPaid = holidayPayItems(state.holidayPay, jobsMap, fromK, toK).filter((x) => ui.statsJob === 'all' || x.stream.job.id === ui.statsJob).reduce((a, x) => a + x.amt.worked, 0);
   const hasDelivery = worked.some((s) => jobsMap[s.jobId]?.delivery);
   const appLabel = tipLabel(state.jobs.find((j) => j.delivery));
 
@@ -647,6 +936,7 @@ function viewStats() {
       <div><b>${fmtHours(sum.hours)}</b><small>${plural(sum.shifts, 'shift')}</small></div>
       <div><b>${money(sum.wage)}</b><small>wages</small></div>
       ${hasDelivery ? `<div><b>${money(sum.mileagePay)}</b><small>mileage pay</small></div>` : ''}
+      ${holidayPaid ? `<div><b>${money(holidayPaid)}</b><small>holiday pay, not in the total</small></div>` : ''}
     </div>
     ${chart}
     ${hasDelivery ? `<section class="block"><div class="block-head"><h2>On the road</h2></div>
@@ -1177,7 +1467,7 @@ const TYPE_PRESETS = [
   { name: 'Close', icon: 'lock', start: '17:00', end: '23:00', color: '#e5484d' },
   { name: 'Lunch', icon: 'sun', start: '11:00', end: '15:00', color: '#12a594' },
   { name: 'Double', icon: 'pizza', start: '11:00', end: '23:00', color: '#f76b15' },
-  { name: 'Annual leave', icon: 'palm', allDay: true, off: true, color: '#46a758', reminder: 'none' },
+  { name: 'Annual leave', icon: 'palm', allDay: true, off: true, holiday: true, color: '#46a758', reminder: 'none' },
   { name: 'Sick', icon: 'plus', allDay: true, off: true, color: '#8d8d8d', reminder: 'none' },
   { name: 'Appointment', icon: 'clock', start: '10:00', end: '11:00', off: true, color: '#0090ff', reminder: '60' },
 ];
@@ -1203,6 +1493,8 @@ function templateForm(t, preset) {
         ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
       </div>
       <label class="toggle"><input type="checkbox" name="paid" ${x.off ? '' : 'checked'}> Counts as paid work (turn off for leave, sick days, appointments)</label>
+      <div data-type-hours>${field('Hours paid for the day', `<input name="paidHours" type="number" inputmode="decimal" step="any" min="0" max="24" value="${x.paidHours ?? ''}" placeholder="counts as 0 until filled in">`)}</div>
+      <label class="toggle" data-type-holiday><input type="checkbox" name="holiday" ${x.holiday ? 'checked' : ''}> Comes off my holiday allowance</label>
       ${field('Reminder (in your phone calendar)', `<select name="reminder">${reminderOptions(x.reminder ?? '60')}</select>`)}
       <button class="btn primary block" type="submit">Save</button>
       ${t ? `<button class="btn danger-ghost block" type="button" data-action="delete-template" data-id="${t.id}">Delete shift type</button>` : ''}
@@ -1213,6 +1505,8 @@ function refreshTypePreview(form) {
   const color = form.elements.color?.value || COLORS[0];
   form.style.setProperty('--c', color);
   form.querySelector('[data-times]').hidden = form.elements.allDay.checked;
+  form.querySelector('[data-type-hours]').hidden = !form.elements.allDay.checked || !form.elements.paid.checked;
+  form.querySelector('[data-type-holiday]').hidden = form.elements.paid.checked;
   const icon = form.elements.icon?.value;
   const label = form.elements.short.value || (form.elements.allDay.checked ? form.elements.name.value : form.elements.start.value) || 'Preview';
   const name = form.elements.name.value;
@@ -1260,6 +1554,8 @@ function shiftForm(s, date, quick = false) {
         ${field('End', live ? '<input disabled value="running">' : `<input name="end" type="time" required value="${s && !live ? hhmm(times.end) : x.end}">`)}
         ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
       </div>
+      <div data-paid-hours ${x.allDay && !x.off ? '' : 'hidden'}>${field('Hours paid', `<input name="paidHours" type="number" inputmode="decimal" step="any" min="0" max="24" value="${x.paidHours ?? ''}" placeholder="counts as 0 until filled in">`)}</div>
+      <div data-leave ${x.off && x.holiday && tracksHoliday(job) ? '' : 'hidden'}>${field('Off your holiday allowance', `<input name="leave" type="number" inputmode="decimal" step="any" min="0" value="${x.leave === undefined ? '' : round2(num(x.leave))}" placeholder="usual amount">`)}</div>
       ${quick ? '' : deliveryFields}
       <div class="two">
         ${field(`Hourly rate (blank = ${money(ratesOn(job, x.date).rate)})`, moneyInput('rate', x.rate, ''))}
@@ -1470,12 +1766,21 @@ const forms = {
       name: fd.get('name').trim(), short: fd.get('short').trim(), jobId: fd.get('jobId'), icon: fd.get('icon') || 'none',
       allDay: fd.get('allDay') === 'on', off: fd.get('paid') !== 'on', reminder: fd.get('reminder'),
       start: fd.get('start') || '09:00', end: fd.get('end') || '17:00', breakMins: num(fd.get('breakMins')), color: fd.get('color') || COLORS[0],
+      holiday: fd.get('paid') !== 'on' && fd.get('holiday') === 'on', paidHours: fd.get('paidHours') ? num(fd.get('paidHours')) : undefined,
     };
     update((st) => {
       if (id) {
         Object.assign(st.templates.find((t) => t.id === id), data);
         // Keep future shifts of this type in step with its all-day / paid settings.
-        st.shifts.forEach((s) => { if (s.templateId === id && !isWorked(s) && !s.actualStart) Object.assign(s, { allDay: data.allDay, off: data.off }); });
+        // Shifts already worked keep their pay; whether days off come off the allowance applies to all of them.
+        st.shifts.forEach((s) => {
+          if (s.templateId !== id) return;
+          if ((s.off || !isWorked(s)) && !s.actualStart) {
+            Object.assign(s, { allDay: data.allDay, off: s.date >= todayKey() ? data.off : s.off });
+            s.holiday = !!s.off && data.holiday;
+          }
+          if (s.allDay && !s.off && !isWorked(s) && data.paidHours !== undefined) s.paidHours = data.paidHours;
+        });
       } else st.templates.push({ id: uid(), ...data });
     });
     closeSheet();
@@ -1500,6 +1805,13 @@ const forms = {
     const tpl = templateById(data.templateId);
     data.allDay = !!tpl?.allDay;
     data.off = !!tpl?.off;
+    // A leave day whose type was deleted, or that was booked from the Holiday page, stays leave.
+    if (!tpl && existing?.holiday && existing.off) Object.assign(data, { allDay: existing.allDay, off: true });
+    data.holiday = data.off && (tpl ? !!tpl.holiday : !!existing?.holiday);
+    data.leave = data.holiday && fd.get('leave') !== '' ? num(fd.get('leave')) : undefined;
+    // Left as it was (its stored share can have more decimals than the box shows).
+    if (data.leave !== undefined && existing?.leave !== undefined && data.leave === round2(existing.leave)) data.leave = existing.leave;
+    data.paidHours = data.allDay && !data.off && fd.get('paidHours') !== '' ? num(fd.get('paidHours')) : undefined;
     if (job?.delivery && !data.off) data.delivery = readDelivery(fd, existing?.delivery);
     const wasMissing = existing && !num(existing.delivery?.count) && num(data.delivery?.count);
     update((st) => {
@@ -1517,12 +1829,104 @@ const forms = {
         for (let i = 0; i <= n; i++) st.shifts.push({ id: uid(), ...data, date: dateKey(addDays(parseKey(data.date), 7 * i)) });
       }
     });
+    if (data.paidHours !== undefined || !data.allDay || data.off) update(() => { if (existing) delete existing.was24; });
     closeSheet();
     if (wasMissing) {
       const p = shiftPay(existing, job);
       const left = needsDetails().length;
       toast(`Logged: ${money(p.total)}${left ? ` · ${left} to go` : ' · all caught up'}`);
     } else toast('Saved');
+    if (data.holiday) leaveAdded(data.jobId, [data.date]);
+  },
+  holiday(fd, form) {
+    const job = jobById(form.dataset.id);
+    const opt = (k) => (fd.get(k) === '' || fd.get(k) === null ? undefined : num(fd.get(k)));
+    const yearEnd = `${String(num(fd.get('endMonth'))).padStart(2, '0')}-${String(num(fd.get('endDay'))).padStart(2, '0')}`;
+    const tos = fd.getAll('bl_to');
+    const notes = fd.getAll('bl_note');
+    const blocked = fd.getAll('bl_from').map((from, i) => ({ from, to: tos[i] && tos[i] > from ? tos[i] : from, note: notes[i].trim() })).filter((b) => b.from).sort((a, b) => a.from.localeCompare(b.from));
+    const old = job.holiday || {};
+    const year = holidayYear(yearEnd, todayKey());
+    const allowance = num(fd.get('allowance'));
+    const first = !tracksHoliday(job);
+    update((st) => {
+      // Last year's record stays as it was: only this year on follows the new settings.
+      if (!first) st.shifts.forEach((s) => { if (isLeave(s, job) && s.date < year.start && s.leave === undefined) s.leave = leaveAmount(s, job); });
+      job.holiday = {
+        ...old, yearEnd, unit: fd.get('unit'), hoursPerDay: opt('hoursPerDay'), count: fd.get('count'), workDays: fd.getAll('workDay').map(Number),
+        maxRun: opt('maxRun'), maxInPeriod: opt('maxInPeriod'), periodMonths: opt('periodMonths'), warnDays: opt('warnDays'), blocked,
+        allowances: allowanceFor(old, year) === allowance && old.yearEnd === yearEnd ? old.allowances : withAllowance(old.allowances, allowance, year),
+      };
+    });
+    holidaySheet(job.id);
+    toast(first ? 'Holiday tracking is on' : 'Saved');
+  },
+  carry(fd, form) {
+    const { id, year } = form.dataset;
+    update(() => {
+      const h = jobById(id).holiday;
+      h.carry = { ...h.carry, [year]: num(fd.get('carry')) };
+    });
+    holidaySheet(id, year);
+    toast('Saved');
+  },
+  leave(fd, form) {
+    const draft = leaveDraft(form);
+    if (!draft?.auto.length) return;
+    const list = withTotal(draft, fd.get('amount'));
+    const jobId = draft.job.id;
+    update((st) => {
+      let t = leaveType(jobId);
+      if (!t) {
+        t = { id: uid(), short: '', jobId, start: '09:00', end: '17:00', breakMins: 0, ...TYPE_PRESETS.find((x) => x.holiday) };
+        st.templates.push(t);
+      }
+      st.shifts.push(...list.map((s) => ({ ...s, templateId: t.id })));
+    });
+    holidaySheet(jobId, holidayYear(draft.job.holiday.yearEnd, list[0].date).end);
+    toast(`${plural(list.length, 'day')} added to your calendar`);
+  },
+  'edit-leave'(fd, form) {
+    update((st) => st.shifts.forEach((s) => {
+      const v = fd.get(`d_${s.id}`);
+      if (v === null) return;
+      if (v === '') delete s.leave;
+      else if (s.leave === undefined || num(v) !== round2(s.leave)) s.leave = num(v);
+    }));
+    holidaySheet(form.dataset.id, form.dataset.year);
+    toast('Saved');
+  },
+  'holiday-pay'(fd, form) {
+    const e = readHolidayPay(form);
+    if (!e.date) return toast('Pick the date it lands on.');
+    if (!holidayPayAmount(e, jobById(e.jobId))) return toast('Put in the amount or the hours.');
+    const id = form.dataset.id;
+    update((st) => {
+      st.holidayPay ||= [];
+      const old = st.holidayPay.find((x) => x.id === id);
+      if (old) {
+        if (old.jobId !== e.jobId && st.received) {
+          const from = `${old.jobId}:holiday:${id}`;
+          if (st.received[from] !== undefined) st.received[`${e.jobId}:holiday:${id}`] = st.received[from];
+          delete st.received[from];
+        }
+        Object.assign(old, e);
+      } else st.holidayPay.push({ id: uid(), ...e });
+    });
+    closeSheet();
+    toast(`Holiday pay saved for ${fmtDate(parseKey(e.date))}`);
+  },
+  'paid-hours'(fd) {
+    let n = 0;
+    update((st) => st.shifts.forEach((s) => {
+      const v = fd.get(`h_${s.id}`);
+      if (!v) return;
+      s.paidHours = num(v);
+      delete s.was24;
+      n++;
+    }));
+    closeSheet();
+    if (n) toast(`${plural(n, 'shift')} updated`);
   },
   tip(fd, form) {
     const amount = round2(num(fd.get('amount')));
@@ -1585,6 +1989,7 @@ const actions = {
       st.jobs = st.jobs.filter((j) => j.id !== id);
       st.templates = st.templates.filter((t) => t.jobId !== id);
       st.shifts = st.shifts.filter((s) => s.jobId !== id);
+      st.holidayPay = (st.holidayPay || []).filter((e) => e.jobId !== id);
       if (st.live && !st.shifts.some((s) => s.id === st.live.shiftId)) st.live = null;
     });
     closeSheet();
@@ -1596,6 +2001,34 @@ const actions = {
   },
   'rc-remove': (el) => el.closest('.rc-row').remove(),
   'new-template': () => templateForm(),
+  holiday: (el) => holidaySheet(el.dataset.id),
+  'holiday-settings': (el) => holidaySettings(el.dataset.id),
+  'holiday-off': (el) => {
+    if (!confirm('Stop tracking holiday for this job? Your allowance and rules are removed. Time off already on your calendar stays.')) return;
+    update(() => delete jobById(el.dataset.id).holiday);
+    closeSheet();
+  },
+  'bl-add': () => document.getElementById('bl-list').insertAdjacentHTML('beforeend', blockedRow()),
+  'book-leave': (el) => bookLeaveSheet(el.dataset.id),
+  'edit-leave': (el) => editLeaveSheet(el.dataset.id, el.dataset.from, el.dataset.to, el.dataset.year),
+  'delete-leave': (el) => {
+    if (!confirm('Remove this time off from your calendar?')) return;
+    const { id, from, to, year } = el.dataset;
+    const job = jobById(id);
+    update((st) => (st.shifts = st.shifts.filter((s) => !(isLeave(s, job) && s.date >= from && s.date <= to))));
+    holidaySheet(id, year);
+  },
+  'holiday-pay': (el) => holidayPaySheet(state.holidayPay?.find((e) => e.id === el.dataset.id), el.dataset.job),
+  'delete-holiday-pay': (el) => {
+    if (!confirm('Delete this holiday pay?')) return;
+    update((st) => {
+      const e = st.holidayPay.find((x) => x.id === el.dataset.id);
+      st.holidayPay = st.holidayPay.filter((x) => x !== e);
+      if (e && st.received) delete st.received[`${e.jobId}:holiday:${e.id}`];
+    });
+    closeSheet();
+  },
+  'paid-hours': () => paidHoursSheet(),
   'type-preset': (el) => templateForm(null, TYPE_PRESETS[Number(el.dataset.i)]),
   'sync-calendar': () => calendarSheet(),
   'do-export-ics': () => {
@@ -1637,12 +2070,14 @@ const actions = {
     const s = shiftById(el.dataset.id);
     const date = prompt('Copy to which date? (YYYY-MM-DD)', dateKey(addDays(parseKey(s.date), 7)));
     if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
-    update((st) => st.shifts.push({ id: uid(), jobId: s.jobId, templateId: s.templateId, date, start: s.start, end: s.end, breakMins: s.breakMins, rate: s.rate, notes: s.notes }));
+    update((st) => st.shifts.push({ id: uid(), jobId: s.jobId, templateId: s.templateId, date, start: s.start, end: s.end, breakMins: s.breakMins, rate: s.rate, notes: s.notes, ...typeFields(s) }));
     closeSheet();
     toast(`Copied to ${fmtDate(parseKey(date))}`);
   },
   'add-template-shift': (el) => {
-    update((st) => st.shifts.push(shiftFromTemplate(templateById(el.dataset.id), el.dataset.date)));
+    const t = templateById(el.dataset.id);
+    update((st) => st.shifts.push(shiftFromTemplate(t, el.dataset.date)));
+    if (t.off && t.holiday) leaveAdded(t.jobId, [el.dataset.date]);
     openDay(el.dataset.date);
   },
   'clock-in': (el) => {
@@ -1894,6 +2329,12 @@ document.addEventListener('input', (e) => {
   if (form) refreshSchedules(form);
   const tf = e.target.closest('form[data-form="template"]');
   if (tf) refreshTypePreview(tf);
+  const hp = e.target.closest('form[data-form="holiday-pay"]');
+  if (hp) refreshHolidayPayForm(hp);
+  const lf = e.target.closest('form[data-form="leave"]');
+  if (lf) refreshLeaveForm(lf, e.target.name !== 'amount');
+  const hf = e.target.closest('form[data-form="holiday"]');
+  if (hf) refreshHolidayForm(hf);
 });
 
 document.addEventListener('change', (e) => {
@@ -1905,6 +2346,12 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   switch (el.dataset.change) {
+    case 'holiday-year':
+      holidaySheet(el.dataset.id, el.value);
+      break;
+    case 'holiday-pay-job':
+      holidayPaySheet(null, el.value);
+      break;
     case 'mileage-year':
       mileageTaxSheet(num(el.value));
       break;
@@ -1951,6 +2398,9 @@ document.addEventListener('change', (e) => {
       f.jobId.value = t.jobId;
       document.getElementById('shift-del').hidden = !jobById(t.jobId)?.delivery || !!t.off;
       f.querySelector('[data-shift-times]').hidden = !!t.allDay;
+      f.querySelector('[data-paid-hours]').hidden = !t.allDay || !!t.off;
+      if (t.paidHours !== undefined) f.paidHours.value = t.paidHours;
+      f.querySelector('[data-leave]').hidden = !(t.off && t.holiday && tracksHoliday(jobById(t.jobId)));
       break;
     }
     case 'stats-job':

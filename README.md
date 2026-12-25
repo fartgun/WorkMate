@@ -9,6 +9,7 @@ No account, no server, no subscription: all data stays on your device.
 - Multiple jobs, each with its own colour and hourly rate
 - Shift types with icons, colours, all-day and not-paid types (Annual leave, Sick, Appointment) and per-type reminders
 - Month calendar with **quick-add mode**: pick a shift type, tap days to add/remove
+- All-day shift types can be paid: say how many hours the day is paid, and it counts as 0 until you do
 - Repeat a shift weekly, duplicate shifts, overnight shifts, unpaid breaks, per-shift rate overrides
 - Send shifts to your phone's calendar (.ics) with reminders, which your calendar turns into notifications
 
@@ -26,6 +27,14 @@ No account, no server, no subscription: all data stays on your device.
 - Weekly / fortnightly / 4-weekly, monthly on a date, last Friday of the month, last working day
 - Rate changes with start dates (e.g. per-drop rate dropping from 1.80 to 1.30)
 - Pay tab: what's landing on each payday and the work it covers, plus "actually got" to check your payslip
+
+**Holiday (per job, Calendar tab)**
+- Allowance in days or hours, decimals allowed, for a holiday year that ends on any date
+- Taken, booked, left and days until it resets, with a reminder when there's still some left
+- A week off can use all 7 days or only the days you'd normally work, and any booking can be changed by hand
+- Optional rules that warn but never block: most days in one go, most days within some months, dates when holiday isn't allowed
+- Each holiday year keeps its own record. Nothing carries over unless you put it in
+- Holiday pay goes on the payday it lands on, by amount or hours, separate from wages. It never changes hours worked or hourly rates
 
 **Stats**
 - Week / month / year / all-time totals: wages, mileage pay, tips, hours, all-in hourly rate
@@ -75,6 +84,7 @@ Any static file server works, e.g. `python3 -m http.server` then open http://loc
 - `index.html`, `css/app.css` – app shell and styles
 - `js/app.js` – views (Today, Calendar, Stats, Settings), forms and actions
 - `js/calc.js` – hours/pay calculations (pure functions)
+- `js/holiday.js` – holiday allowance, rules and holiday pay (pure functions)
 - `js/store.js` – saved data
 - `js/exporters.js` – CSV, calendar and backup exports
 - `js/drive.js`, `js/config.js` – Google Drive backups (switched on by the client ID in `config.js`)

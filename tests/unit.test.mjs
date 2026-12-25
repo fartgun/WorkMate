@@ -364,3 +364,120 @@ test('Drive backups: a copy set aside today is never cleared out today', () => {
   const files = named('workmate-backup-app-2026-12-04-kept-1.json', 'workmate-backup-app-2026-12-03.json');
   assert.deepEqual(backupsToDelete(files, 'workmate-backup-app-2026-12-04.json', 1).map((f) => f.name), ['workmate-backup-app-2026-12-03.json']);
 });
+
+// ---------- all-day shifts and holiday ----------
+const H = await import('../js/holiday.js');
+const { holidayPayItems } = await import('../js/pay.js');
+const { needsPaidHours } = await import('../js/calc.js');
+const dayList = (from, n) => Array.from({ length: n }, (_, i) => dateKey(addDays(parseKey(from), i)));
+const off = (date, extra = {}) => ({ id: date, jobId: 'j', date, allDay: true, off: true, holiday: true, ...extra });
+const hol = (h = {}) => ({ ...job, holiday: { yearEnd: '03-31', unit: 'days', count: 'all', allowances: [{ from: '2025-04-01', amount: 28 }], ...h } });
+
+test('a paid all-day shift counts its paid hours, and 0 (not 24) until they are filled in', () => {
+  const s = { jobId: 'j', date: '2026-08-03', allDay: true };
+  assert.equal(shiftHours(s), 0);
+  assert.equal(shiftPay(s, job).wage, 0);
+  assert.equal(needsPaidHours(s), true);
+  assert.equal(shiftHours({ ...s, paidHours: 7.5 }), 7.5);
+  assert.equal(shiftPay({ ...s, paidHours: 7.5 }, job).wage.toFixed(2), '95.70');
+  assert.equal(needsPaidHours({ ...s, paidHours: 0 }), false);
+  assert.equal(needsPaidHours({ ...s, off: true }), false);
+});
+
+test('holiday year that crosses New Year', () => {
+  assert.deepEqual(H.holidayYear('03-31', '2026-12-25'), { start: '2026-04-01', end: '2027-03-31' });
+  assert.deepEqual(H.holidayYear('03-31', '2027-01-02'), { start: '2026-04-01', end: '2027-03-31' });
+  assert.deepEqual(H.holidayYear('03-31', '2027-03-31'), { start: '2026-04-01', end: '2027-03-31' });
+  assert.deepEqual(H.holidayYear('03-31', '2027-04-01'), { start: '2027-04-01', end: '2028-03-31' });
+  assert.deepEqual(H.holidayYear('12-31', '2026-06-01'), { start: '2026-01-01', end: '2026-12-31' });
+  assert.deepEqual(H.holidayYear('02-29', '2027-02-28'), { start: '2026-03-01', end: '2027-02-28' });
+  assert.deepEqual(H.holidayYear('02-29', '2028-02-29'), { start: '2027-03-01', end: '2028-02-29' });
+});
+
+test('taken, booked, left and days to the reset', () => {
+  const shifts = [...dayList('2026-12-20', 7).map((d) => off(d)), off('2027-02-10'), { ...off('2027-02-11'), jobId: 'other' }, { id: 'x', jobId: 'j', date: '2027-02-12', off: true }];
+  const s = H.holidaySummary(shifts, hol(), '2026-12-22');
+  assert.equal(s.taken, 3);
+  assert.equal(s.booked, 5);
+  assert.equal(s.left, 20);
+  assert.equal(s.daysToReset, 100);
+});
+
+test('leave that crosses the reset date comes off each year', () => {
+  const j = hol();
+  const shifts = dayList('2027-03-29', 7).map((d) => off(d));
+  assert.equal(H.holidaySummary(shifts, j, '2027-03-01').booked, 3);
+  assert.equal(H.holidaySummary(shifts, j, '2027-03-01', H.holidayYear('03-31', '2027-04-01')).booked, 4);
+});
+
+test('decimal allowances and part days', () => {
+  const j = hol({ allowances: [{ from: '2025-04-01', amount: 22.4 }] });
+  const s = H.holidaySummary([off('2026-05-01', { leave: 0.5 }), off('2026-05-02', { leave: 0.1 }), off('2026-05-03', { leave: 0.2 })], j, '2026-06-01');
+  assert.equal(s.taken, 0.8);
+  assert.equal(s.left, 21.6);
+});
+
+test('an allowance in hours, and only working days counting', () => {
+  const j = hol({ unit: 'hours', hoursPerDay: 7.5, count: 'working', workDays: [1, 2, 3, 4, 5], allowances: [{ from: '2025-04-01', amount: 150 }] });
+  const s = H.holidaySummary(dayList('2026-08-03', 7).map((d) => off(d)), j, '2026-09-01'); // Monday to Sunday
+  assert.equal(s.taken, 37.5);
+  assert.equal(s.left, 112.5);
+});
+
+test('a new holiday year starts fresh, keeps last year, and only carries over what you say', () => {
+  const first = H.holidayYear('03-31', '2026-05-01');
+  const second = H.holidayYear('03-31', '2027-05-01');
+  const j = hol({ allowances: H.withAllowance(H.withAllowance([], 28, first), 30, second) });
+  const shifts = dayList('2026-08-01', 10).map((d) => off(d));
+  assert.equal(H.holidaySummary(shifts, j, '2027-05-01', first).left, 18, 'last year keeps its own allowance');
+  assert.equal(H.holidaySummary(shifts, j, '2027-05-01').left, 30, 'nothing carried over');
+  j.holiday.carry = { [second.end]: 2.5 };
+  assert.equal(H.holidaySummary(shifts, j, '2027-05-01').left, 32.5);
+  assert.equal(H.allowanceFor(j.holiday, H.holidayYear('03-31', '2025-05-01')), null, 'years before tracking have no allowance');
+});
+
+test('holiday rules warn about too long, too much in a period, blocked dates and going over', () => {
+  const j = hol({ maxRun: 14, maxInPeriod: 14, periodMonths: 2, blocked: [{ from: '2026-12-20', to: '2026-12-27', note: 'Christmas' }] });
+  const week = dayList('2026-06-01', 7);
+  const check = (dates, before = []) => H.leaveWarnings(dates, [...before, ...dates].map((d) => off(d)), j, '2026-05-01').map((w) => w.type);
+  assert.deepEqual(check(week), []);
+  assert.deepEqual(check(dayList('2026-06-01', 14)), []);
+  assert.deepEqual(check(dayList('2026-06-01', 15)), ['run', 'period']);
+  assert.deepEqual(check(dayList('2026-06-08', 8), week), ['run', 'period'], 'joins up with leave already booked');
+  assert.deepEqual(check(dayList('2026-07-20', 8), week), ['period']);
+  assert.deepEqual(check(dayList('2026-08-01', 8), week), [], 'two months on, the count starts again');
+  assert.deepEqual(check(['2026-12-27']), ['blocked']);
+  assert.deepEqual(check(['2026-12-28']), []);
+  assert.deepEqual(check(['2027-02-01'], dayList('2026-04-01', 28)), ['over'], 'an old long stretch is not blamed on the new day');
+});
+
+test('days not normally worked do not split a stretch of leave', () => {
+  const j = hol({ count: 'working', workDays: [1, 2, 3, 4, 5], maxRun: 9 });
+  const dates = [...dayList('2026-06-01', 5), ...dayList('2026-06-08', 5)]; // two weeks, Monday to Friday
+  assert.deepEqual(H.leaveWarnings(dates, dates.map((d) => off(d)), j, '2026-05-01'), [{ type: 'run', days: 10, max: 9 }]);
+});
+
+test('leave next to each other is one stretch', () => {
+  const runs = H.leaveRuns([...dayList('2027-03-26', 4), '2027-05-01'].map((d) => off(d)), hol()); // over a clock change
+  assert.deepEqual(runs.map((r) => [r.from, r.to, r.amount]), [['2027-03-26', '2027-03-29', 4], ['2027-05-01', '2027-05-01', 1]]);
+});
+
+test('holiday pay on a day I worked is separate and changes no hours, rates or stats', () => {
+  const worked = { id: 'w', jobId: 'j', date: '2026-09-07', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 5 } };
+  const leave = dayList('2026-08-03', 3).map((d) => off(d));
+  const now = new Date('2026-10-01T12:00');
+  const before = summarize([worked], { j: job }, now);
+  const items = holidayPayItems([{ id: 'h', jobId: 'j', date: '2026-09-07', hours: 21 }, { id: 'g', jobId: 'gone', date: '2026-09-07', amount: 5 }], { j: job }, '2026-09-01', '2026-09-30');
+  assert.equal(items.length, 1);
+  assert.equal(items[0].amt.worked.toFixed(2), '267.96');
+  assert.equal(items[0].period.payday, '2026-09-07');
+  assert.equal(items[0].amt.hours, 0);
+  assert.deepEqual(summarize([worked, ...leave].filter((s) => isWorked(s, now)), { j: job }, now), before);
+});
+
+test('holiday pay: a typed amount wins, hours use the rate on that payday', () => {
+  const j = { ...job, rateChanges: [{ from: '2026-10-01', rate: 13 }] };
+  assert.equal(H.holidayPayAmount({ date: '2026-11-02', hours: 10 }, j), 130);
+  assert.equal(H.holidayPayAmount({ date: '2026-11-02', hours: 10, rate: 12.5 }, j), 125);
+  assert.equal(H.holidayPayAmount({ date: '2026-11-02', hours: 10, amount: 118.4 }, j), 118.4);
+});

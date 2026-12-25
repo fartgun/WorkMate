@@ -1112,6 +1112,117 @@ async function check(name, fn) {
       await c.close();
     });
 
+    // Holiday, and all-day shifts that used to count as 24 hours. Opens a backup from before both.
+    const hctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' });
+    const hp = await newPage(hctx);
+    await hp.clock.install({ time: new Date('2026-08-20T10:00:00Z') });
+    const hs = () => hp.evaluate(() => window.workmate.state());
+    const hshot = (n) => SHOTS && hp.screenshot({ path: path.join(SHOTS, `${String(step).padStart(2, '0')}-${n}.png`) });
+    const oldBackup = {
+      app: 'WorkMate', version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1 },
+      jobs: [{ id: 'j', name: 'Test job', color: '#0090ff', profile: '', delivery: false, rate: 10, rateChanges: [], pay: { wage: { type: 'weekly', every: 4, anchor: '2026-08-03', lag: 1 } } }],
+      templates: [
+        { id: 'al', name: 'Annual leave', icon: 'palm', jobId: 'j', allDay: true, off: true, start: '09:00', end: '17:00', color: '#46a758' },
+        { id: 'tr', name: 'Training', icon: 'star', jobId: 'j', allDay: true, off: false, start: '09:00', end: '17:00', color: '#e5484d' },
+      ],
+      shifts: [
+        { id: 'a', jobId: 'j', templateId: 'al', date: '2026-07-06', start: '09:00', end: '17:00', allDay: true, off: true },
+        { id: 'b', jobId: 'j', templateId: 'tr', date: '2026-08-10', start: '09:00', end: '17:00', breakMins: 0, allDay: true },
+        { id: 'c', jobId: 'j', date: '2026-08-31', start: '09:00', end: '14:00', breakMins: 0 },
+      ],
+      received: {}, live: null,
+    };
+
+    await check('old backup: all-day shifts no longer count as 24 hours, and the app says which moved', async () => {
+      await hp.goto(BASE);
+      await hp.setInputFiles('#import-file', { name: 'old.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(oldBackup)) });
+      await hp.waitForFunction(() => window.workmate.state().shifts.length === 3);
+      const s = await hs();
+      assert.equal(s.shifts.find((x) => x.id === 'a').holiday, true, 'old annual leave counts as holiday');
+      assert.deepEqual(s.holidayPay, []);
+      await hp.click('.nudge[data-action=paid-hours]');
+      assert.match(await hp.textContent('#sheet-body'), /10 Aug 2026[\s\S]*was 24h, £240\.00/);
+      await hshot('paid-hours');
+      await hp.fill('[name=h_b]', '7.5');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('.nudge[data-action=paid-hours]', { state: 'detached' });
+      const b = (await hs()).shifts.find((x) => x.id === 'b');
+      assert.equal(b.paidHours, 7.5);
+      assert.ok(!('was24' in b));
+    });
+
+    await check('holiday: set up, book over the reset date, warnings never block', async () => {
+      await hp.click('.tabbar [data-view=calendar]');
+      await hp.click('#holiday-block [data-action=holiday-settings]');
+      await hp.fill('[name=endDay]', '30');
+      await hp.selectOption('[name=endMonth]', '9');
+      await hp.fill('[name=allowance]', '10.5');
+      await hp.fill('[name=maxRun]', '5');
+      await hp.click('[data-action=bl-add]');
+      await hp.fill('[name=bl_from]', '2026-09-28');
+      await hp.fill('[name=bl_note]', 'Stock take');
+      await hshot('holiday-settings');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#holiday-sum');
+      assert.match(await hp.textContent('#sheet-body'), /9\.5 days left[\s\S]*Taken1 day[\s\S]*42 days/);
+      await hp.click('[data-action=book-leave]');
+      await hp.fill('[name=from]', '2026-09-27');
+      await hp.fill('[name=to]', '2026-10-03');
+      assert.equal(await hp.inputValue('[name=amount]'), '7');
+      assert.match(await hp.textContent('#leave-check'), /7 days in one go\. The most is 5[\s\S]*isn't allowed on Mon,? 28 Sept? \(Stock take\)/);
+      await hshot('book-leave');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#holiday-sum');
+      assert.match(await hp.textContent('#sheet-body'), /5\.5 days left/); // 4 of the 7 are before the reset
+      await hshot('holiday');
+      assert.equal((await hs()).shifts.filter((x) => x.holiday).length, 8);
+      await hp.selectOption('[data-change=holiday-year]', '2027-09-30');
+      assert.match(await hp.textContent('#sheet-body'), /7\.5 days left[\s\S]*Carried over/);
+      await hp.fill('[name=carry]', '1.5');
+      await hp.click('[data-form=carry] button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("9 days left")');
+      await hp.click('[data-action=edit-leave]');
+      await hp.fill('#sheet input[type=number] >> nth=0', '0.5');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("9.5 days left")');
+      await hp.click('[data-action=close-sheet]');
+      await hp.click('.tabbar [data-view=home]');
+      await hp.waitForSelector('.nudge[data-action=holiday]:has-text("5.5 days of holiday left")');
+    });
+
+    await check('holiday pay: lands on a payday after the time off, apart from wages and stats', async () => {
+      await hp.click('.tabbar [data-view=stats]');
+      await hp.click('[data-action=stats-period][data-p=year]');
+      const facts = async () => (await hp.textContent('.facts')).replace(/£[\d.,]+holiday pay, not in the total/, '').trim();
+      const before = await facts();
+      await hp.click('.tabbar [data-view=pay]');
+      await hp.click('[data-action=holiday-pay]');
+      assert.equal(await hp.inputValue('[name=payday]'), '2026-08-31');
+      await hp.fill('[name=hours]', '14');
+      assert.match(await hp.textContent('[data-preview]'), /£140\.00/);
+      await hshot('holiday-pay');
+      await hp.click('#sheet form button[type=submit]');
+      const card = hp.locator('.pay-card', { hasText: 'Holiday pay' });
+      await card.waitFor();
+      assert.match(await card.textContent(), /£140\.00/);
+      assert.match(await hp.textContent('.page-head'), /£215\.00/); // 7.5 hours' wages plus the holiday pay
+      await hshot('pay-with-holiday');
+      await hp.click('.tabbar [data-view=stats]');
+      await hp.waitForSelector('.facts:has-text("holiday pay, not in the total")');
+      assert.equal(await facts(), before, 'hours, rate and wages are the same');
+      // Fixing the amount to match the payslip.
+      await hp.click('.tabbar [data-view=pay]');
+      await hp.click('.pay-card [data-action=holiday-pay]');
+      await hp.fill('[name=amount]', '131.25');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('.pay-card:has-text("£131.25")');
+      const s = await hs();
+      assert.equal(s.holidayPay.length, 1);
+      await hp.reload();
+      assert.deepEqual((await hs()).holidayPay, JSON.parse(JSON.stringify(s.holidayPay)));
+      await hctx.close();
+    });
+
     await check('light mode renders', async () => {
       await p.emulateMedia({ colorScheme: 'light' });
       await tab('home');
