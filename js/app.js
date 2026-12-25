@@ -1,14 +1,16 @@
-import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
+import { state, update, save, onChange, onSaved, takeQueued, jobById, templateById, shiftById, replaceAll, migrate, problems, snapshot, listSnapshots, restoreSnapshot, requestPersist } from './store.js';
 import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
 import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
-import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit, carMiles } from './calc.js';
-import { periodsBetween, payStreams, periodAmount, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
+import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit, needsPaidHours, carMiles } from './calc.js';
+import { holidayYear, previousYear, allowanceFor, withAllowance, isLeave, leaveAmount, holidaySummary, leaveRuns, leaveWarnings, holidayPayAmount } from './holiday.js';
+import { periodsBetween, payStreams, periodAmount, holidayPayItems, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
-import { shiftsCsv, shiftsIcs, backupJson, backupName, mileageLogCsv } from './exporters.js';
+import { shiftsCsv, shiftsIcs, backupJson, backupName, driveBackupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
-import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
-import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup } from './drive.js';
+import { readFile, planImport, planTotals, applyImport, undoImport, csvTemplate } from './importer.js';
+import { mileageRelief, taxablePay, estimateTaxBack, TAX_YEARS, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
+import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup, parseBackupName } from './drive.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
   fmtTime, fmtDate, fmtHours, fmtDuration, num, round2, weekdayNames, download, COLORS,
@@ -138,7 +140,7 @@ function shiftRow(s, { showDate = true } = {}) {
   const sub = [s.allDay ? 'All day' : timeRange(s), state.jobs.length > 1 ? job?.name : null, job?.delivery && worked ? plural(p.deliveries, 'drop') : null].filter(Boolean).join(' · ');
   return `<button class="row" data-action="edit-shift" data-id="${s.id}" style="--c:${jobColor(s)}">
     ${showDate ? `<span class="datebox"><b>${d.getDate()}</b><small>${d.toLocaleDateString(undefined, { weekday: 'short' })}</small></span>` : '<span class="tick"></span>'}
-    <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
+    <span class="grow"><span class="title">${esc(tpl?.name || job?.name || 'Shift')}${live ? ' <span class="tag live-tag">live</span>' : ''}${['added', 'replaced'].includes(s.importedFrom?.how) ? ' <span class="tag">from file</span>' : ''}</span><span class="sub">${esc(sub)}</span></span>
     ${s.off ? `<span class="type-ic sm">${typeIcon(tpl)}</span>` : `<span class="amt ${worked ? '' : 'planned'}">${money(p.total)}<small>${fmtHours(p.hours)}</small></span>`}
   </button>`;
 }
@@ -175,10 +177,11 @@ function payItems(fromKey, toKey) {
       }
     }
   }
+  items.push(...holidayPayItems(state.holidayPay, jobsById(), fromKey, toKey));
   return items.sort((a, b) => a.period.payday.localeCompare(b.period.payday));
 }
 
-const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length);
+const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length) || !!state.holidayPay?.length;
 
 // ---------- HOME ----------
 function greeting() {
@@ -223,6 +226,17 @@ function viewHome() {
     </button>`;
   }
 
+  const noHours = missingPaidHours();
+  if (noHours.length && !live) {
+    const old = noHours.filter((s) => s.was24).length;
+    html += `<button class="nudge" data-action="paid-hours">
+      ${icon('pen')}
+      <span class="grow"><b>${noHours.length === 1 ? 'One all-day shift needs its hours' : `${noHours.length} all-day shifts need their hours`}</b><small>${old ? 'Used to count as 24 hours. Tap to see what changed' : 'Counted as 0 hours until you add them'}</small></span>
+      ${icon('arrow')}
+    </button>`;
+  }
+  if (!live) html += holidayNudges();
+
   const unwrapped = state.shifts.filter((x) => x.wrapPending && x.actualEnd).sort((a, b) => b.actualEnd.localeCompare(a.actualEnd))[0];
   if (unwrapped && !live) {
     html += `<button class="nudge" data-action="wrap-up" data-id="${unwrapped.id}">
@@ -239,7 +253,7 @@ function viewHome() {
 
   if (backupDue() && !live) {
     html += driveOn()
-      ? `<button class="nudge subtle" data-action="drive-backup">${icon('coin')}<span class="grow"><b>Tap to back up to Google Drive</b><small>${state.settings.drive.lastAt ? `Last saved ${fmtDate(new Date(state.settings.drive.lastAt))}` : 'Not saved there yet'}. Google needs a quick tap now and then.</small></span>${icon('arrow')}</button>`
+      ? `<button class="nudge subtle" data-action="drive-backup">${icon('coin')}<span class="grow"><b>Tap to back up to Google Drive</b><small>${state.settings.drive.lastAt ? `Last saved ${fmtDate(new Date(state.settings.drive.lastAt))}` : 'Not saved there yet'}. ${isNative ? esc(state.settings.drive.problem || '') : 'Google needs a quick tap now and then.'}</small></span>${icon('arrow')}</button>`
       : `<button class="nudge subtle" data-action="export-backup">${icon('coin')}<span class="grow"><b>${state.settings.lastBackup ? 'Time for a backup' : 'Back up your shifts'}</b><small>Save a copy to Google Drive in two taps</small></span>${icon('arrow')}</button>`;
   }
   html += live ? liveCard(live) : startCard();
@@ -381,6 +395,7 @@ function viewCalendar() {
       <div><b>${moneyRound(sum.tips)}</b><small>tips</small></div>
     </div>
     <p class="fine">Includes planned shifts. <i class="payday">£</i> marks a payday.</p>
+    ${holidayBlock()}
     <button class="btn ghost block" data-action="sync-calendar">Send shifts to phone calendar</button>`;
 }
 
@@ -482,12 +497,284 @@ function togglePaint(key, cell) {
     update((st) => (st.shifts = st.shifts.filter((s) => s !== existing)));
   } else {
     update((st) => st.shifts.push(shiftFromTemplate(t, key)));
+    if (t.off && t.holiday) leaveAdded(t.jobId, [key]);
     navigator.vibrate?.(10);
   }
   document.querySelector(`[data-date="${key}"]`)?.classList.add('pop');
 }
 
-const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins), ...(t.allDay ? { allDay: true } : {}), ...(t.off ? { off: true } : {}) });
+const shiftFromTemplate = (t, date) => ({ id: uid(), jobId: t.jobId, templateId: t.id, date, start: t.start, end: t.end, breakMins: num(t.breakMins), ...typeFields(t) });
+// What a shift takes from its type besides the times.
+const typeFields = (t) => ({ ...(t.allDay ? { allDay: true } : {}), ...(t.off ? { off: true } : {}), ...(t.off && t.holiday ? { holiday: true } : {}), ...(t.allDay && !t.off && t.paidHours !== undefined ? { paidHours: t.paidHours } : {}) });
+
+// ---------- HOLIDAY ----------
+const tracksHoliday = (job) => !!job?.holiday?.yearEnd;
+const amountText = (n, u) => `${round2(n)} ${u === 'hours' ? 'hour' : 'day'}${round2(n) === 1 ? '' : 's'}`;
+const shortDay = (key) => fmtDate(parseKey(key), { day: 'numeric', month: 'short' });
+const spanText = (from, to) => (from === to ? fmtDate(parseKey(from)) : `${fmtDate(parseKey(from))} – ${fmtDate(parseKey(to))}`);
+const leaveType = (jobId) => state.templates.find((t) => t.jobId === jobId && t.off && t.holiday);
+
+function warningText(w, job) {
+  if (w.type === 'over') return `That's ${amountText(w.by, job.holiday.unit)} more than you have for the holiday year ending ${shortDay(w.end)}.`;
+  if (w.type === 'run') return `That's ${plural(w.days, 'day')} in one go. The most is ${w.max}.`;
+  if (w.type === 'period') return `That's ${plural(w.days, 'day')} within ${plural(w.months, 'month')}. The most is ${w.max}.`;
+  return `Holiday isn't allowed on ${fmtDate(parseKey(w.date))}${w.note ? ` (${w.note})` : ''}.`;
+}
+
+// Leave can also be added from the calendar and the shift form. It always saves; this only says what to check.
+function leaveAdded(jobId, dates) {
+  const job = jobById(jobId);
+  const w = leaveWarnings(dates, state.shifts, job, todayKey());
+  if (w.length) toast(`Added, but check: ${warningText(w[0], job)}`, { label: 'Holiday', fn: () => holidaySheet(job.id) });
+}
+
+const resetSoon = (job, sum) => sum.left > 0 && sum.daysToReset <= num(job.holiday.warnDays, 60);
+const resetText = (sum) => `${sum.daysToReset === 1 ? 'Resets tomorrow' : `Resets in ${sum.daysToReset} days`}, on ${fmtDate(addDays(parseKey(sum.end), 1), { day: 'numeric', month: 'long' })}`;
+
+function holidayNudges() {
+  return state.jobs.filter(tracksHoliday).map((job) => {
+    const sum = holidaySummary(state.shifts, job, todayKey());
+    if (!resetSoon(job, sum)) return '';
+    return `<button class="nudge subtle" data-action="holiday" data-id="${job.id}">${iconSvg('palm')}<span class="grow"><b>${amountText(sum.left, sum.unit)} of holiday left to book</b><small>${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}${resetText(sum)}</small></span>${icon('arrow')}</button>`;
+  }).join('');
+}
+
+function holidayBlock() {
+  if (!state.jobs.length) return '';
+  return `<section class="block" id="holiday-block"><div class="block-head"><h2>Holiday</h2></div>
+    ${state.jobs.map((job) => {
+      if (!tracksHoliday(job)) return `<button class="row" data-action="holiday-settings" data-id="${job.id}" style="--c:${job.color}"><span class="tick"></span><span class="grow"><span class="title">Track your holiday</span><span class="sub">${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}days taken, booked and left</span></span><span class="chev">›</span></button>`;
+      const sum = holidaySummary(state.shifts, job, todayKey());
+      return `<button class="row" data-action="holiday" data-id="${job.id}" style="--c:${job.color}"><span class="tick"></span><span class="grow"><span class="title">${sum.left === null ? 'Holiday' : sum.left < 0 ? `${amountText(-sum.left, sum.unit)} over` : `${amountText(sum.left, sum.unit)} left`}</span><span class="sub">${state.jobs.length > 1 ? `${esc(job.name)} · ` : ''}${resetText(sum)}</span></span><span class="chev">›</span></button>`;
+    }).join('')}
+  </section>`;
+}
+
+function holidaySheet(jobId, yearEndKey) {
+  const job = jobById(jobId);
+  if (!tracksHoliday(job)) return holidaySettings(jobId);
+  const h = job.holiday;
+  const today = todayKey();
+  const thisYear = holidayYear(h.yearEnd, today);
+  const year = yearEndKey ? holidayYear(h.yearEnd, yearEndKey) : thisYear;
+  const sum = holidaySummary(state.shifts, job, today, year);
+  const current = year.end === thisYear.end;
+  const prev = previousYear(h.yearEnd, year);
+  const last = holidaySummary(state.shifts, job, today, prev);
+  const runs = leaveRuns(state.shifts.filter((s) => s.date >= year.start && s.date <= year.end), job);
+  const paid = (state.holidayPay || []).filter((e) => e.jobId === job.id && e.date >= year.start && e.date <= year.end).sort((a, b) => a.date.localeCompare(b.date));
+  // Every year with something in it, plus next year for booking ahead.
+  const ends = new Set([thisYear.end, year.end, holidayYear(h.yearEnd, dateKey(addDays(parseKey(thisYear.end), 1))).end]);
+  for (const s of state.shifts) if (isLeave(s, job)) ends.add(holidayYear(h.yearEnd, s.date).end);
+  for (const a of h.allowances || []) if (a.from <= today) ends.add(holidayYear(h.yearEnd, a.from).end);
+  const u = sum.unit;
+  openSheet(`<p class="eyebrow">Holiday${state.jobs.length > 1 ? ` · ${esc(job.name)}` : ''}</p>
+    <h2>${sum.left === null ? 'No allowance set' : sum.left < 0 ? `${amountText(-sum.left, u)} over` : `${amountText(sum.left, u)} left`}</h2>
+    ${field('Holiday year', `<select data-change="holiday-year" data-id="${job.id}">${[...ends].sort().reverse().map((e) => { const y = holidayYear(h.yearEnd, e); return `<option value="${e}" ${e === year.end ? 'selected' : ''}>${shortDay(y.start)} ${y.start.slice(0, 4)} – ${shortDay(e)} ${e.slice(0, 4)}${e === thisYear.end ? ' (this one)' : ''}</option>`; }).join('')}</select>`)}
+    <table class="tbl" id="holiday-sum"><tbody>
+      ${sum.total === null ? '' : `<tr><td>Allowance</td><td>${amountText(sum.allowance, u)}</td></tr>${sum.carried ? `<tr><td>Carried over</td><td>${amountText(sum.carried, u)}</td></tr>` : ''}`}
+      <tr><td>Taken</td><td>${amountText(sum.taken, u)}</td></tr>
+      <tr><td>Booked</td><td>${amountText(sum.booked, u)}</td></tr>
+      ${sum.left === null ? '' : `<tr class="best"><td>Left</td><td>${amountText(sum.left, u)}</td></tr>`}
+      ${current ? `<tr><td>Until it resets</td><td>${plural(sum.daysToReset, 'day')}</td></tr>` : ''}
+    </tbody></table>
+    ${current && resetSoon(job, sum) ? `<p class="callout">${iconSvg('palm')} <span>You still have holiday left. ${resetText(sum)}, and it won't carry over unless your work agrees.</span></p>` : ''}
+    <button class="btn primary block" data-action="book-leave" data-id="${job.id}">Book time off</button>
+    <button class="btn block" data-action="holiday-pay" data-job="${job.id}">Add holiday pay</button>
+    <h3 class="form-sec">Time off</h3>
+    ${runs.length ? runs.map((r) => `<button class="row" data-action="edit-leave" data-id="${job.id}" data-from="${r.from}" data-to="${r.to}" data-year="${year.end}"><span class="grow"><span class="title">${spanText(r.from, r.to)}</span><span class="sub">${amountText(r.amount, u)} off your allowance${r.to <= today ? ' · taken' : r.from > today ? ' · booked' : ' · now'}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">Nothing in this holiday year.</p>'}
+    ${paid.length ? `<h3 class="form-sec">Holiday pay</h3>${paid.map((e) => `<button class="row" data-action="holiday-pay" data-id="${e.id}"><span class="grow"><span class="title">${money(holidayPayAmount(e, job))}</span><span class="sub">paid ${fmtDate(parseKey(e.date))}${e.note ? ` · ${esc(e.note)}` : ''}</span></span><span class="chev">›</span></button>`).join('')}` : ''}
+    ${sum.total !== null && year.end >= thisYear.end ? `<form data-form="carry" data-id="${job.id}" data-year="${year.end}">
+      <h3 class="form-sec">Carried over</h3>
+      <p class="fine">Nothing carries over by itself.${last.left > 0 ? ` You had ${amountText(last.left, u)} left in the year before.` : ''} If your work lets you bring some into this year, put it here.</p>
+      <div class="two">${field(u === 'hours' ? 'Hours' : 'Days', `<input name="carry" type="number" inputmode="decimal" step="any" min="0" value="${sum.carried || ''}" placeholder="0">`)}<button class="btn block" type="submit">Save</button></div>
+    </form>` : ''}
+    <button class="link center-link" data-action="holiday-settings" data-id="${job.id}">Holiday settings</button>`);
+}
+
+const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(2024, i, 1).toLocaleDateString(undefined, { month: 'long' }));
+const blockedRow = (b = {}) => `<div class="rc-row">
+  ${field('From', `<input type="date" name="bl_from" value="${b.from || ''}">`)}
+  ${field('To', `<input type="date" name="bl_to" value="${b.to || ''}">`)}
+  ${field('Note', `<input name="bl_note" value="${esc(b.note || '')}" placeholder="e.g. Christmas">`, 'wide')}
+  <button type="button" class="rc-x" data-action="rc-remove" aria-label="Remove">×</button>
+</div>`;
+
+function holidaySettings(jobId) {
+  const job = jobById(jobId);
+  const h = job.holiday || {};
+  const [m, d] = (h.yearEnd || '12-31').split('-').map(Number);
+  const allowance = h.yearEnd ? allowanceFor(h, holidayYear(h.yearEnd, todayKey())) : null;
+  const work = h.workDays || [1, 2, 3, 4, 5];
+  const opt = (name, v, ph) => `<input name="${name}" type="number" inputmode="decimal" step="any" min="0" value="${v ?? ''}" placeholder="${ph}">`;
+  openSheet(`<p class="eyebrow">Holiday settings</p><h2>${esc(job.name)}</h2>
+    <form data-form="holiday" data-id="${job.id}">
+      <p class="fine">Your contract, payslip or manager can tell you these.</p>
+      <div class="two">
+        ${field('Holiday year ends on', `<input name="endDay" type="number" inputmode="numeric" min="1" max="31" required value="${d}">`)}
+        ${field('of', `<select name="endMonth">${MONTHS.map((x, i) => `<option value="${i + 1}" ${i + 1 === m ? 'selected' : ''}>${x}</option>`).join('')}</select>`)}
+      </div>
+      <div class="two">
+        ${field('Allowance for the year', `<input name="allowance" type="number" inputmode="decimal" step="any" min="0" required value="${allowance ?? ''}">`)}
+        ${field('Counted in', `<select name="unit"><option value="days" ${h.unit === 'hours' ? '' : 'selected'}>Days</option><option value="hours" ${h.unit === 'hours' ? 'selected' : ''}>Hours</option></select>`)}
+      </div>
+      <div data-hours-only>${field('Hours a day off uses', opt('hoursPerDay', h.hoursPerDay, 'e.g. 8'))}</div>
+      ${field('A week off uses', `<select name="count"><option value="all" ${h.count === 'working' ? '' : 'selected'}>All 7 days</option><option value="working" ${h.count === 'working' ? 'selected' : ''}>Only the days I'd normally work</option></select>`)}
+      <div data-working-only>${field('Days you normally work', `<div class="seg">${weekdayNames(1, 'narrow').map((n, i) => `<label><input type="checkbox" name="workDay" value="${(i + 1) % 7}" ${work.includes((i + 1) % 7) ? 'checked' : ''}><span>${n}</span></label>`).join('')}</div>`)}</div>
+      <p class="fine">Not sure? Ask at work. You can change this later and the days left are worked out again.</p>
+      <h3 class="form-sec">Rules at work (optional)</h3>
+      <p class="fine">WorkMate warns you about these but never stops you booking.</p>
+      <div class="two">
+        ${field('Most days in one go', opt('maxRun', h.maxRun, 'no limit'))}
+        ${field('Warn before the reset', opt('warnDays', h.warnDays, '60 days'))}
+      </div>
+      <div class="two">
+        ${field('Most days', opt('maxInPeriod', h.maxInPeriod, 'no limit'))}
+        ${field('within this many months', `<input name="periodMonths" type="number" inputmode="numeric" step="1" min="1" max="12" value="${h.periodMonths ?? ''}" placeholder="e.g. 3">`)}
+      </div>
+      <h3 class="form-sec">Dates when holiday isn't allowed</h3>
+      <div id="bl-list">${(h.blocked || []).map(blockedRow).join('')}</div>
+      <button type="button" class="btn ghost block" data-action="bl-add">+ Add dates</button>
+      <button class="btn primary block" type="submit">Save</button>
+      ${h.yearEnd ? `<button class="btn danger-ghost block" type="button" data-action="holiday-off" data-id="${job.id}">Stop tracking holiday</button>` : ''}
+    </form>`);
+  refreshHolidayForm($sheetBody.querySelector('form'));
+}
+
+function refreshHolidayForm(form) {
+  form.querySelector('[data-hours-only]').hidden = form.unit.value !== 'hours';
+  form.querySelector('[data-working-only]').hidden = form.count.value !== 'working';
+}
+
+function bookLeaveSheet(jobId) {
+  const job = jobById(jobId);
+  const tomorrow = dateKey(addDays(new Date(), 1));
+  openSheet(`<p class="eyebrow">Holiday</p><h2>Book time off</h2>
+    <form data-form="leave" data-id="${job.id}">
+      <div class="two">
+        ${field('First day off', `<input name="from" type="date" required value="${tomorrow}">`)}
+        ${field('Last day off', `<input name="to" type="date" required value="${tomorrow}">`)}
+      </div>
+      ${field(`${job.holiday.unit === 'hours' ? 'Hours' : 'Days'} off your allowance`, '<input name="amount" type="number" inputmode="decimal" step="any" min="0">')}
+      <div id="leave-check"></div>
+      <button class="btn primary block" type="submit">Add to my calendar</button>
+      <p class="fine">This only keeps track for you. You still need to ask your work for the time off.</p>
+    </form>`);
+  refreshLeaveForm($sheetBody.querySelector('form'), true);
+}
+
+// The days in the booking form that aren't already leave, as shifts ready to add.
+function leaveDraft(form) {
+  const job = jobById(form.dataset.id);
+  const { from, to } = Object.fromEntries(new FormData(form));
+  if (!from || !to || to < from || dayKeys(from, to).length > 366) return null;
+  const have = new Set(state.shifts.filter((s) => isLeave(s, job)).map((s) => s.date));
+  const days = dayKeys(from, to);
+  const auto = days.filter((k) => !have.has(k)).map((date) => ({ id: uid(), jobId: job.id, date, start: '09:00', end: '17:00', breakMins: 0, allDay: true, off: true, holiday: true }));
+  const usual = round2(auto.reduce((a, s) => a + leaveAmount(s, job), 0));
+  return { job, days, auto, usual };
+}
+
+// A total typed in by hand is shared out over the days that count (or all of them if none do).
+function withTotal(draft, total) {
+  if (total === '' || round2(num(total)) === draft.usual) return draft.auto;
+  const counted = draft.auto.filter((s) => leaveAmount(s, draft.job) > 0);
+  const over = counted.length ? counted : draft.auto;
+  return draft.auto.map((s) => ({ ...s, leave: over.includes(s) ? num(total) / over.length : 0 }));
+}
+
+function refreshLeaveForm(form, datesChanged) {
+  const box = form.querySelector('#leave-check');
+  const draft = leaveDraft(form);
+  form.querySelector('[type=submit]').disabled = !draft?.auto.length;
+  if (!draft) {
+    box.innerHTML = '<p class="callout"><span>The last day can\'t be before the first day.</span></p>';
+    return;
+  }
+  if (datesChanged) form.amount.value = draft.usual;
+  const list = withTotal(draft, form.amount.value);
+  const all = [...state.shifts, ...list];
+  const warn = leaveWarnings(list.map((s) => s.date), all, draft.job, todayKey());
+  const clash = state.shifts.filter((s) => s.jobId === draft.job.id && !s.off && draft.days.includes(s.date) && !s.actualStart);
+  const sum = holidaySummary(all, draft.job, todayKey(), holidayYear(draft.job.holiday.yearEnd, form.from.value));
+  box.innerHTML = `${draft.auto.length < draft.days.length ? `<p class="fine">${plural(draft.days.length - draft.auto.length, 'day')} already booked off, so ${draft.days.length - draft.auto.length === 1 ? "it won't" : "they won't"} be added twice.</p>` : ''}
+    ${warn.map((w) => `<p class="callout warn">${icon('flame')} <span>${esc(warningText(w, draft.job))}</span></p>`).join('')}
+    ${clash.length ? `<p class="callout">${icon('pen')} <span>You have ${plural(clash.length, 'shift')} on your calendar in these dates, first on ${fmtDate(parseKey(clash.map((s) => s.date).sort()[0]))}. ${clash.length === 1 ? 'It stays' : 'They stay'} until you delete ${clash.length === 1 ? 'it' : 'them'}.</span></p>` : ''}
+    ${sum.left === null ? '' : `<p class="fine">Leaves you with ${sum.left < 0 ? `${amountText(-sum.left, sum.unit)} over` : amountText(sum.left, sum.unit)} for the year ending ${shortDay(sum.end)}.</p>`}`;
+}
+
+function editLeaveSheet(jobId, from, to, year) {
+  const job = jobById(jobId);
+  const list = state.shifts.filter((s) => isLeave(s, job) && s.date >= from && s.date <= to).sort((a, b) => a.date.localeCompare(b.date));
+  openSheet(`<p class="eyebrow">Time off</p><h2>${spanText(from, to)}</h2>
+    <form data-form="edit-leave" data-id="${job.id}" data-year="${year}">
+      <p class="fine">How much each day takes off your allowance, in ${job.holiday.unit === 'hours' ? 'hours' : 'days'}. Clear a box to go back to the usual amount.</p>
+      ${list.map((s) => field(fmtDate(parseKey(s.date), { weekday: 'long', day: 'numeric', month: 'long' }), `<input name="d_${s.id}" type="number" inputmode="decimal" step="any" min="0" value="${s.leave === undefined ? '' : round2(num(s.leave))}" placeholder="${round2(leaveAmount({ ...s, leave: undefined }, job))}">`)).join('')}
+      <button class="btn primary block" type="submit">Save</button>
+      <button class="btn danger-ghost block" type="button" data-action="delete-leave" data-id="${job.id}" data-from="${from}" data-to="${to}" data-year="${year}">Remove this time off</button>
+    </form>`);
+}
+
+// Holiday pay goes on a payday, not on the days off: it's often paid weeks later, when you're back at work.
+function holidayPaySheet(entry, jobId) {
+  const job = jobById(entry?.jobId || jobId) || state.jobs[0];
+  const wage = payStreams(job).find((x) => x.key === 'wage');
+  const today = todayKey();
+  const days = wage ? periodsBetween(wage.schedule, addDays(new Date(), -190), addDays(new Date(), 100)).map((x) => x.payday) : [];
+  const date = entry?.date || days.find((k) => k >= today) || today;
+  const other = !days.includes(date);
+  openSheet(`<p class="eyebrow">Holiday pay</p><h2>${entry ? 'Edit holiday pay' : 'Add holiday pay'}</h2>
+    <form data-form="holiday-pay" data-id="${entry?.id || ''}">
+      ${state.jobs.length > 1 ? field('Job', `<select name="jobId" ${entry ? '' : 'data-change="holiday-pay-job"'}>${state.jobs.map((j) => `<option value="${j.id}" ${j.id === job.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}</select>`) : `<input type="hidden" name="jobId" value="${job.id}">`}
+      ${field('Payday it lands on', `<select name="payday">${days.map((k) => `<option value="${k}" ${k === date ? 'selected' : ''}>${fmtDate(parseKey(k), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}${k >= today && k === days.find((x) => x >= today) ? ' (next)' : ''}</option>`).join('')}<option value="" ${other ? 'selected' : ''}>Another date</option></select>`)}
+      <div data-other-date ${other ? '' : 'hidden'}>${field('Date', `<input name="date" type="date" value="${date}">`)}</div>
+      <div class="two">
+        ${field('Amount before tax', moneyInput('amount', entry?.amount))}
+        ${field('or hours paid', `<input name="hours" type="number" inputmode="decimal" step="any" min="0" value="${entry?.hours ?? ''}">`)}
+      </div>
+      ${field('Hourly rate for those hours', moneyInput('rate', entry?.rate, 'usual'))}
+      <p class="preview" data-preview></p>
+      ${field('Note', `<input name="note" value="${esc(entry?.note || '')}" placeholder="e.g. week off in August">`)}
+      <p class="fine">Use the amount on your payslip if you have it. Holiday pay is often an average of past weeks, so it may not match your usual rate. It's kept apart from wages and doesn't change your hours or hourly rate.</p>
+      <button class="btn primary block" type="submit">Save</button>
+      ${entry ? `<button class="btn danger-ghost block" type="button" data-action="delete-holiday-pay" data-id="${entry.id}">Delete</button>` : ''}
+    </form>`);
+  refreshHolidayPayForm($sheetBody.querySelector('form'));
+}
+
+function readHolidayPay(form) {
+  const f = Object.fromEntries(new FormData(form));
+  const opt = (v) => (v === '' || v === undefined ? undefined : num(v));
+  return { jobId: f.jobId, date: f.payday || f.date, amount: opt(f.amount), hours: opt(f.hours), rate: opt(f.rate), note: (f.note || '').trim() || undefined };
+}
+
+function refreshHolidayPayForm(form) {
+  form.querySelector('[data-other-date]').hidden = !!form.payday.value;
+  const e = readHolidayPay(form);
+  const v = e.date ? holidayPayAmount(e, jobById(e.jobId)) : 0;
+  form.querySelector('[data-preview]').innerHTML = v ? `<b>${money(v)}</b> holiday pay on <b>${fmtDate(parseKey(e.date))}</b>` : 'Put in the amount or the hours.';
+}
+
+// ---------- all-day shifts with no paid hours ----------
+const missingPaidHours = () => state.shifts.filter(needsPaidHours).sort((a, b) => a.date.localeCompare(b.date));
+
+function paidHoursSheet() {
+  const list = missingPaidHours();
+  if (!list.length) return closeSheet();
+  const old = list.filter((s) => s.was24);
+  openSheet(`<p class="eyebrow">All-day shifts</p><h2>How many hours were paid?</h2>
+    ${old.length ? `<p class="callout">${icon('pen')} <span>WorkMate used to count these as 24 hours a day, which was wrong. ${old.length === 1 ? 'The one' : `The ${old.length}`} marked below now count${old.length === 1 ? 's' : ''} as 0 until you fill in the hours, so your totals have moved.</span></p>` : '<p class="fine">All-day shifts count as 0 hours until you say how many are paid.</p>'}
+    <form data-form="paid-hours">
+      ${list.map((s) => {
+        const job = jobById(s.jobId);
+        const was = s.was24 ? Math.max(0, 24 - num(s.breakMins) / 60) : 0;
+        const rate = shiftPay(s, job).rate;
+        return field(`${fmtDate(parseKey(s.date), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · ${esc(templateById(s.templateId)?.name || job?.name || 'Shift')}${was ? ` <small>was ${fmtHours(was)}, ${money(was * rate)}</small>` : ''}`, `<input name="h_${s.id}" type="number" inputmode="decimal" step="any" min="0" max="24" placeholder="hours paid">`);
+      }).join('')}
+      <p class="fine">Was it holiday or sick leave? Leave it empty, then open the shift and change its type to Annual leave or Sick.</p>
+      <button class="btn primary block" type="submit">Save</button>
+    </form>`);
+}
 
 // ---------- PAY ----------
 function viewPay() {
@@ -513,8 +800,8 @@ function viewPay() {
     return `<article class="pay-card" style="--c:${x.stream.job.color}">
       <div class="pc-head">
         <span class="datebox"><b>${parseKey(x.period.payday).getDate()}</b><small>${parseKey(x.period.payday).toLocaleDateString(undefined, { month: 'short' })}</small></span>
-        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}</small></span>
-        <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
+        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}${x.entry ? `${x.entry.note ? esc(x.entry.note) : 'separate from wages'} · <button class="link" data-action="holiday-pay" data-id="${x.entry.id}">Edit</button>` : `work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}`}</small></span>
+        <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : x.entry ? '' : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
       </div>
       ${isPast ? `<label class="got">Actually got <input type="number" inputmode="decimal" step="0.01" placeholder="${round2(x.amt.worked)}" value="${got ?? ''}" data-change="received" data-key="${x.key}">
         ${diff === null ? '' : Math.abs(diff) < 0.01 ? '<span class="tag ok">spot on</span>' : `<span class="tag ${diff < 0 ? 'bad' : 'ok'}">${diff > 0 ? '+' : ''}${money(diff)}</span>`}</label>` : ''}
@@ -526,7 +813,8 @@ function viewPay() {
       <p class="muted">${next ? `${fmtDate(parseKey(next.period.payday), { weekday: 'long', day: 'numeric', month: 'long' })} · ${sameDay.map((x) => esc(streamLabel(x.stream))).join(' & ')}` : ''}${nextPlanned ? `<br>+ ${money(nextPlanned)} more if you work your planned shifts` : ''}</p>
     </header>
     <section class="block"><div class="block-head"><h2>Coming in</h2></div>
-      ${upcoming.slice(0, 8).map((x) => card(x, false)).join('')}
+      ${upcoming.slice(0, 8).map((x) => card(x, false)).join('') || '<p class="empty">Nothing coming up.</p>'}
+      <button class="btn ghost block" data-action="holiday-pay">Add holiday pay</button>
     </section>
     ${past.length ? `<section class="block"><div class="block-head"><h2>Already paid</h2></div>
       <p class="fine">Pop in what actually landed in your bank to check you were paid right.</p>
@@ -588,6 +876,8 @@ function viewStats() {
   if (ui.statsJob !== 'all') inRange = inRange.filter((s) => s.jobId === ui.statsJob);
   const worked = inRange.filter((s) => isWorked(s));
   const sum = summarize(worked, jobsMap);
+  // Shown on its own: holiday pay isn't in the totals, so it can't change hours or hourly rates.
+  const holidayPaid = holidayPayItems(state.holidayPay, jobsMap, fromK, toK).filter((x) => ui.statsJob === 'all' || x.stream.job.id === ui.statsJob).reduce((a, x) => a + x.amt.worked, 0);
   const hasDelivery = worked.some((s) => jobsMap[s.jobId]?.delivery);
   const appLabel = tipLabel(state.jobs.find((j) => j.delivery));
 
@@ -647,6 +937,7 @@ function viewStats() {
       <div><b>${fmtHours(sum.hours)}</b><small>${plural(sum.shifts, 'shift')}</small></div>
       <div><b>${money(sum.wage)}</b><small>wages</small></div>
       ${hasDelivery ? `<div><b>${money(sum.mileagePay)}</b><small>mileage pay</small></div>` : ''}
+      ${holidayPaid ? `<div><b>${money(holidayPaid)}</b><small>holiday pay, not in the total</small></div>` : ''}
     </div>
     ${chart}
     ${hasDelivery ? `<section class="block"><div class="block-head"><h2>On the road</h2></div>
@@ -702,40 +993,93 @@ function checkForUpdateQuietly() {
 // UK employees using their own vehicle can claim tax back on HMRC's approved rate per business mile,
 // minus what work pays towards mileage (see js/tax.js). Shown for UK settings only.
 const ukMiles = () => state.settings.currency === 'GBP' && (state.settings.distanceUnit || 'mi') === 'mi';
-const taxRate = () => num(state.settings.taxRate ?? 20);
+// Everything the mileage estimate needs for one tax year (from the shifts, plus what was typed in).
+function mileageTax(year) {
+  const jm = jobsById();
+  const details = state.settings.taxYears?.[year] || {};
+  const relief = mileageRelief(state.shifts, jm, year);
+  const pay = taxablePay(state.shifts, state.holidayPay, jm, year);
+  return { ...relief, details, workPay: pay, est: estimateTaxBack({ claim: relief.claim, pay: pay.total, year, region: state.settings.taxRegion, details }) };
+}
+const allowanceOf = (year) => moneyRound(TAX_YEARS[year].allowance);
+const taxBackTitle = ({ est }) =>
+  est.reason === 'norates' ? 'No estimate for this tax year' : est.reason === 'noclaim' ? 'Nothing to claim yet' : est.taxBack >= 0.005 ? `About ${money(est.taxBack)} back` : 'About £0 back';
+// Why it's £0 or held down, in one plain sentence.
+function taxBackReason({ est, claim }, year) {
+  const soFar = year === taxYearOf(todayKey()) ? ' so far' : '';
+  switch (est.reason) {
+    case 'norates': return "WorkMate doesn't have HMRC's rates for this tax year, so it can't work out an estimate.";
+    case 'notax': return "You've said you don't pay income tax, so there's no tax to get back.";
+    case 'nonepaid': return "You've entered £0 income tax paid, so there's no tax to get back.";
+    case 'under': return `Your taxable pay${soFar} is about ${money(est.pay)}, which is under the ${allowanceOf(year)} you can earn before paying income tax, so there's no tax to get back.`;
+    case 'capped': return `You can't get back more income tax than you've paid, which is about ${money(est.tax)}${soFar}.`;
+    default: return '';
+  }
+}
 
 function mileageTaxBlock(dayKey) {
   if (!ukMiles() || !state.jobs.some(claimable)) return '';
   const year = taxYearOf(dayKey);
-  const r = mileageRelief(state.shifts, jobsById(), year, { taxRate: taxRate() });
+  const r = mileageTax(year);
   if (!r.rows.length && !r.noMiles) return '';
   return `<section class="block"><div class="block-head"><h2>Mileage tax back</h2><button class="link" data-action="mileage-tax" data-year="${year}">Details</button></div>
-    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.taxBack >= 0.005 ? `About ${money(r.taxBack)} back from HMRC` : 'Nothing to claim yet'}</span><span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
+    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.est.taxBack >= 0.005 ? `About ${money(r.est.taxBack)} back from HMRC (estimate)` : r.est.reason === 'noclaim' || r.est.reason === 'norates' ? taxBackTitle(r) : 'About £0 back from HMRC (estimate)'}</span>${r.est.taxBack < 0.005 && r.est.reason !== 'noclaim' ? `<span class="sub wrap">${taxBackReason(r, year)}</span>` : ''}<span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
   </section>`;
+}
+
+// The parts of the sheet that change as the driver fills in the boxes, so typing isn't interrupted.
+function mileageTaxResult(r, year) {
+  const { est, details } = r;
+  const why = taxBackReason(r, year);
+  return {
+    head: `<h2>${taxBackTitle(r)}</h2>
+    <p class="fine">This is an estimate, not a promise from HMRC.</p>
+    ${why ? `<p class="callout" id="tax-why">${icon('coin')} <span>${why}</span></p>` : ''}`,
+    table: `<table class="tbl"><tbody>
+      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
+      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
+      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
+      <tr class="best"><td>You can claim tax back on</td><td>${money(r.claim)}</td></tr>
+      ${details.noTax ? '' : `<tr><td>Taxable pay in WorkMate${year === taxYearOf(todayKey()) ? ' so far' : ''}</td><td>${money(r.workPay.total)}</td></tr>
+      ${num(details.otherPay) ? `<tr><td>Pay from other jobs</td><td>${money(num(details.otherPay))}</td></tr>` : ''}
+      <tr><td>${est.fromPayslip ? 'Income tax paid (you entered)' : 'Income tax on that (estimate)'}</td><td>${money(est.tax)}</td></tr>`}
+      <tr><td>Estimated tax back</td><td><b>${money(est.taxBack)}</b></td></tr>
+    </tbody></table>`,
+  };
+}
+
+function refreshMileageTax(year) {
+  const parts = mileageTaxResult(mileageTax(year), year);
+  document.getElementById('tax-head').innerHTML = parts.head;
+  document.getElementById('tax-table').innerHTML = parts.table;
 }
 
 function mileageTaxSheet(year) {
   ui.taxYear = year;
-  const jm = jobsById();
-  const r = mileageRelief(state.shifts, jm, year, { taxRate: taxRate() });
+  const r = mileageTax(year);
+  const { details } = r;
+  const rates = TAX_YEARS[year];
+  const parts = mileageTaxResult(r, year);
+  const p = (n) => `${Math.round(n * 100)}p`;
   const thisYear = taxYearOf(todayKey());
   const years = [];
   for (let y = thisYear; y >= thisYear - YEARS_BACK; y--) years.push(y);
   const noPostcode = state.jobs.filter((j) => claimable(j) && !j.storePostcode);
-  const rates = [[20, '20% (basic rate)'], [40, '40% (higher rate)'], [19, '19% (Scotland, starter)'], [21, '21% (Scotland, intermediate)'], [42, '42% (Scotland, higher)']];
-  openSheet(`<p class="eyebrow">Mileage tax back</p><h2>${r.taxBack >= 0.005 ? `About ${money(r.taxBack)}` : 'Nothing to claim yet'}</h2>
+  openSheet(`<p class="eyebrow">Mileage tax back</p><div id="tax-head">${parts.head}</div>
     <div class="two">
       ${field('Tax year', `<select data-change="mileage-year">${years.map((y) => `<option value="${y}" ${y === year ? 'selected' : ''}>${taxYearLabel(y)}${y === thisYear ? ' (this one)' : ''}</option>`).join('')}</select>`)}
-      ${field('Your tax rate', `<select data-change="tax-rate">${rates.map(([v, l]) => `<option value="${v}" ${taxRate() === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+      ${field('Where you live', `<select data-change="tax-region"><option value="uk">Rest of the UK</option><option value="scotland" ${state.settings.taxRegion === 'scotland' ? 'selected' : ''}>Scotland</option></select>`)}
     </div>
-    <table class="tbl"><tbody>
-      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
-      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
-      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
-      <tr class="best"><td>You can claim</td><td>${money(r.claim)}</td></tr>
-      <tr><td>Tax back at ${taxRate()}%</td><td><b>${money(r.taxBack)}</b></td></tr>
-    </tbody></table>
-    <p class="fine">HMRC's rate per business mile: cars ${year >= 2026 ? '55p' : '45p'} for the first 10,000 miles then 25p, mopeds and motorcycles 24p, bicycles 20p. Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
+    <div id="tax-table">${parts.table}</div>
+    <h3 class="form-sec">Make the estimate better</h3>
+    <label class="toggle"><input type="checkbox" data-change="tax-none" ${details.noTax ? 'checked' : ''}> I don't pay income tax</label>
+    ${details.noTax ? '' : `<div class="two">
+      ${field('Pay from other jobs', `<input type="number" inputmode="decimal" min="0" step="0.01" data-change="tax-detail" data-key="otherPay" value="${esc(details.otherPay ?? '')}" placeholder="0.00">`)}
+      ${field('Income tax paid this year', `<input type="number" inputmode="decimal" min="0" step="0.01" data-change="tax-detail" data-key="taxPaid" value="${esc(details.taxPaid ?? '')}" placeholder="Optional">`)}
+    </div>
+    <p class="fine">Both are for ${taxYearLabel(year)}. Pay from other jobs means pay before tax from jobs that aren't in WorkMate. Income tax paid covers all your jobs: it's on your payslip ("tax paid to date") or P60, and is used instead of the estimate. Don't include National Insurance.</p>`}
+    <p class="fine">Taxable pay counts wages, app tips and holiday pay by the day worked or paid. It leaves out mileage pay up to HMRC's approved amount, and cash and other tips.${rates ? ` The tax-free allowance for ${taxYearLabel(year)} is ${allowanceOf(year)} (<a href="${rates.taxUrl}" target="_blank" rel="noopener">GOV.UK</a>).` : ''}</p>
+    <p class="fine">${rates ? `HMRC's rate per business mile: cars ${p(rates.mileage.car)} for the first 10,000 miles then ${p(rates.mileage.carOver)}, mopeds and motorcycles ${p(rates.mileage.moped)}, bicycles ${p(rates.mileage.bike)} (<a href="${rates.mileageUrl}" target="_blank" rel="noopener">GOV.UK</a>). ` : ''}Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
     ${r.noMiles ? `<p class="callout">${icon('arrow')} <span>${plural(r.noMiles, 'shift')} this tax year ${r.noMiles === 1 ? 'has' : 'have'} no miles, so ${r.noMiles === 1 ? "it isn't" : "they aren't"} counted. Open ${r.noMiles === 1 ? 'it' : 'each one'} from your shifts list and add the miles.</span></p>` : ''}
     ${noPostcode.length ? `<p class="callout">${icon('arrow')} <span>HMRC asks for the start and end postcode of each journey. Add your store's postcode to ${noPostcode.map((j) => `<button class="link" data-action="edit-job" data-id="${j.id}">${esc(j.name)}</button>`).join(', ')}.</span></p>` : ''}
     <button class="btn primary block" data-action="mileage-log" data-year="${year}" ${r.rows.length ? '' : 'disabled'}>Mileage log for HMRC (CSV)</button>
@@ -746,7 +1090,7 @@ function mileageTaxSheet(year) {
       <li>If you fill in a Self Assessment tax return, claim on that instead.</li>
       <li>You can claim for this tax year and the 4 before it.</li>
     </ol>
-    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is a guide, not tax advice: check your payslip for the mileage you were paid.</p>`);
+    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is an estimate, not tax advice: check your payslip for the mileage you were paid.</p>`);
 }
 
 // ---------- SETTINGS ----------
@@ -791,6 +1135,8 @@ function viewSettings() {
       : '<button class="btn primary block" data-action="export-backup">Back up now</button>'}
       <button class="btn block" data-action="safety-copies">Safety copies (last 14 days)</button>
       <button class="btn block" data-action="import">Restore a backup file</button>
+      <button class="btn block" data-action="add-file">Add shifts from a file</button>
+      ${state.lastImport ? `<button class="btn ghost block" data-action="undo-import">${esc(undoImportText(state.lastImport))}</button>` : ''}
       ${driveOn() ? '<button class="link center-link" data-action="drive-off">Stop Google Drive backups</button>' : ''}
       <button class="btn block" data-action="export-ics">Add shifts to phone calendar</button>
       <button class="btn block" data-action="export-csv-all">Export all shifts (CSV)</button>
@@ -831,7 +1177,12 @@ async function backupNow() {
 }
 
 function backupDue() {
-  if (state.shifts.filter((s) => isWorked(s)).length < 5) return false;
+  if (state.shifts.filter((s) => isWorked(s)).length < (isNative && driveOn() ? 1 : 5)) return false;
+  if (isNative && driveOn()) {
+    // The app can back up by itself, so only ask for a tap when Google needs one or it has been failing for a day.
+    const { due, needsTap } = state.settings.drive;
+    if (needsTap || (due && Date.now() - new Date(due) > 864e5)) return true;
+  }
   const last = driveOn() ? state.settings.drive.lastAt : state.settings.lastBackup;
   return !last || Date.now() - new Date(last) > (driveOn() ? 3 : 14) * 864e5;
 }
@@ -843,42 +1194,72 @@ const backupStale = () => !state.settings.lastBackup || Date.now() - new Date(st
 // Each driver's backups go to their own Google Drive. WorkMate can only save while it's open, so it
 // backs up when a shift is finished (a tap, so Google can show its sign-in window if it needs to)
 // and quietly whenever the app is opened while Google still trusts it (about an hour after a tap).
+// The Android app can get a new pass without a tap, so there a backup is marked as due when a shift
+// finishes and is tried again whenever the app is open, until one works.
 const driveOn = () => driveAvailable() && !!state.settings.drive?.on;
 let driveBusy = false;
 
 function driveStatus() {
   const d = state.settings.drive || {};
   if (!d.on) return `<p><b>• Google Drive backups off</b><small>Turn on to save a copy to your own Google Drive after every shift. Only you can see it.</small></p>`;
-  if (d.problem) return `<p><b>! Google Drive backup didn't finish</b><small>${esc(d.problem)}</small></p>`;
-  return `<p><b>✓ Backing up to Google Drive</b><small>${d.lastAt ? `Last saved ${fmtDate(new Date(d.lastAt))} at ${fmtTime(new Date(d.lastAt))}` : 'Not saved yet'}, in the "WorkMate backups" folder in your Drive.</small></p>`;
+  const last = d.lastAt ? `${fmtDate(new Date(d.lastAt))} at ${fmtTime(new Date(d.lastAt))}` : null;
+  if (d.problem) return `<p><b>! Google Drive backup didn't finish</b><small>${esc(d.problem)} ${last ? `Last one that worked: ${last}.` : 'None has worked yet.'}</small></p>`;
+  return `<p><b>✓ Backing up to Google Drive</b><small>${last ? `Last saved ${last}` : 'Not saved yet'}, in the "WorkMate backups" folder in your Drive.</small></p>`;
 }
 
+// Marks a backup as needed, so the app keeps trying until one works (Android app only).
+function driveDue() {
+  if (isNative && driveOn()) update((st) => (st.settings.drive = { ...st.settings.drive, due: new Date().toISOString() }));
+}
+
+// What to tell the person when a backup in the app didn't work.
+function driveProblem(e) {
+  if (e.needsTap) return 'Google needs you to connect again. Tap to back up to Google Drive.';
+  if (e.code === 'offline' || e instanceof TypeError || e.name === 'TimeoutError') return "Couldn't reach Google. WorkMate will try again while it's open.";
+  return e.message;
+}
+
+let driveAgain = false; // something changed while a backup was being sent
 // Call with tap: true only straight from a button press (nothing awaited before it).
 async function driveBackup({ tap = false, quiet = true } = {}) {
+  if (driveBusy && isNative) driveAgain = true;
   if (!driveOn() || driveBusy || !state.shifts.length) return false;
   driveBusy = true;
   try {
     await getToken({ tap });
-    await uploadBackup(backupName(), backupJson());
+    const due = state.settings.drive.due;
+    await uploadBackup(driveBackupName(), backupJson(), isNative ? { shifts: state.shifts.length } : {});
     const at = new Date().toISOString();
     update((st) => {
-      st.settings.drive = { ...st.settings.drive, lastAt: at, problem: null };
+      const d = st.settings.drive;
+      // Still due if another shift was finished or wrapped up while this copy was being sent.
+      st.settings.drive = { ...d, lastAt: at, problem: null, needsTap: false, due: d.due === due ? null : d.due };
       st.settings.lastBackup = at;
     });
     if (!quiet) toast('Backed up to Google Drive');
     return true;
   } catch (e) {
+    if (isNative) {
+      if (!e.cancelled) update((st) => (st.settings.drive = { ...st.settings.drive, problem: driveProblem(e), needsTap: !!e.needsTap }));
+      if (!quiet && !e.cancelled) toast(driveProblem(e));
+      return false;
+    }
     if (!e.needsTap && !e.cancelled) update((st) => (st.settings.drive = { ...st.settings.drive, problem: e.message }));
     if (!quiet && !e.cancelled) toast(e.message);
     return false;
   } finally {
     driveBusy = false;
+    if (driveAgain) {
+      driveAgain = false;
+      if (state.settings.drive?.due) driveBackup();
+    }
   }
 }
 
 // Quiet backup when the app is opened: only if Google still trusts us and it's been a while.
 function driveBackupIfDue() {
   const last = state.settings.drive?.lastAt;
+  if (isNative && driveOn() && navigator.onLine && state.settings.drive.due) return void driveBackup();
   if (driveOn() && navigator.onLine && (!last || Date.now() - new Date(last) > 6 * 36e5)) driveBackup();
 }
 
@@ -890,7 +1271,7 @@ function driveConnectSheet() {
       <li>WorkMate can only see the files it made. It can't see anything else in your Drive.</li>
       <li>Nobody else gets a copy, including whoever made WorkMate. There's no WorkMate server.</li>
       <li>Lose your phone? Install WorkMate on the new one and tap <b>Restore from Google Drive</b>.</li>
-      <li>Now and then Google shows a quick sign-in window when you finish a shift. That's it checking it's still you.</li>
+      ${isNative ? '<li>No signal? WorkMate tries again when the app is open.</li>' : "<li>Now and then Google shows a quick sign-in window when you finish a shift. That's it checking it's still you.</li>"}
     </ul>
     <button class="btn primary block" data-action="drive-go">Connect Google Drive</button>
     <p class="fine">You can stop it any time in You → Your data. Your backups stay in your Drive until you delete them.</p>`);
@@ -908,6 +1289,115 @@ async function restoreData(data, label) {
   toast('Backup restored');
   return true;
 }
+
+// ---------- add shifts from a file ----------
+// Nothing is saved until the driver taps Add. See js/importer.js for how shifts are matched.
+const importSource = (s) => {
+  const f = s.importedFrom;
+  if (!f) return '';
+  const how = { added: 'Added from', replaced: 'Changed to match', filled: 'Blanks filled in from' }[f.how] || 'Added from';
+  return `${how} ${f.file}${f.at ? ` on ${fmtDate(new Date(f.at), { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}`;
+};
+const DIFF_LABELS = { job: 'Job', date: 'Date', kind: 'Kind', start: 'Start', end: 'End', type: 'Shift type', breakMins: 'Break (min)', paidHours: 'Hours paid', rate: 'Hourly rate', count: 'Drops', far: 'Far drops', miles: 'Distance', cashTips: 'Cash tips', cardTips: 'App tips', fees: 'Order pay', otherTips: 'Other tips', notes: 'Notes' };
+
+function addFileSheet() {
+  openSheet(`<p class="eyebrow">Your data</p><h2>Add shifts from a file</h2>
+    <p>This adds shifts to what's already here. Nothing is replaced, and you see what will happen before anything is saved.</p>
+    <ul class="plain-list">
+      <li>A <b>WorkMate backup</b> works as it is. Only its shifts are added, not its settings, pay ticks or holiday pay.</li>
+      <li>For shifts from work or a spreadsheet, fill in the <b>blank template</b> with one line per shift and save it as CSV.</li>
+    </ul>
+    <button class="btn primary block" data-action="pick-add-file">Choose a file</button>
+    <button class="btn block" data-action="csv-template">Download the blank template</button>
+    <p class="fine">Date, Start and End are needed. Dates can be 2026-07-04 or 04/07/2026. A shift past midnight goes on the day it started.</p>`);
+}
+
+async function openAddFile(file) {
+  try {
+    const parsed = readFile(await file.text(), migrate);
+    if (!parsed.items.length && !parsed.bad.length) throw new Error('There are no shifts in it');
+    ui.imp = { file: parsed, name: file.name, map: { jobs: {}, types: {} }, choices: {} };
+    importPreview();
+  } catch (e) {
+    alert(`Couldn't read ${file.name}: ${e.message}.`);
+  }
+}
+
+const planNow = () => planImport(state, ui.imp.file, ui.imp.map);
+
+function importPreview(keepScroll = false) {
+  const { name, choices } = ui.imp;
+  const plan = planNow();
+  const names = Object.fromEntries([...state.jobs, ...plan.newJobs].map((j) => [j.id, j]));
+  const types = Object.fromEntries([...state.templates, ...plan.newTypes].map((t) => [t.id, t]));
+  const show = (key, v) => {
+    if (v === undefined || v === null || v === '' || v === 0) return '<span class="muted">blank</span>';
+    if (key === 'job') return esc(names[v]?.name || 'Unknown job');
+    if (key === 'type') return esc(types[v]?.name || 'Unknown type');
+    if (key === 'date') return fmtDate(parseKey(v), { day: 'numeric', month: 'short', year: 'numeric' });
+    if (['rate', 'cashTips', 'cardTips', 'fees', 'otherTips'].includes(key)) return money(v);
+    return esc(v);
+  };
+  const day = (s) => fmtDate(parseKey(s.date), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const when = (s) => (s.allDay ? 'All day' : timeRange(s));
+  const line = (s) => `<li><b>${day(s)}</b> · ${esc(when(s))}${state.jobs.length + plan.newJobs.length > 1 ? ` · ${esc(names[s.jobId]?.name || '')}` : ''}</li>`;
+  const list = (items, n = 100) => `<ul class="plain-list">${items.slice(0, n).join('')}${items.length > n ? `<li>and ${items.length - n} more</li>` : ''}</ul>`;
+  const pickJob = (a) => field(a.name ? `Which job is "${esc(a.name)}"? (${plural(a.count, 'shift')})` : `Which job are these for? (${plural(a.count, 'shift')} with no job)`, `<select data-change="imp-job" data-key="${esc(a.key)}">
+      <option value="">Choose...</option>
+      ${state.jobs.map((j) => `<option value="${esc(j.id)}" ${a.pick === j.id ? 'selected' : ''}>${esc(j.name)}</option>`).join('')}
+      <option value="new" ${a.pick === 'new' ? 'selected' : ''}>Add it as a new job</option>
+      <option value="skip" ${a.pick === 'skip' ? 'selected' : ''}>Leave these shifts out</option></select>`);
+  const pickType = (a) => field(`Which ${esc(a.job.name)} shift type is "${esc(a.name)}"? (${plural(a.count, 'shift')})`, `<select data-change="imp-type" data-key="${esc(a.key)}">
+      <option value="">Choose...</option>
+      ${state.templates.filter((t) => t.jobId === a.job.id).map((t) => `<option value="${esc(t.id)}" ${a.pick === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
+      <option value="none" ${a.pick === 'none' ? 'selected' : ''}>No shift type</option>
+      ${a.canAdd ? `<option value="new" ${a.pick === 'new' ? 'selected' : ''}>Add it as a new type</option>` : ''}</select>`);
+  const clash = (c) => {
+    const how = choices[c.key] || 'mine';
+    const opt = (v, l) => `<label><input type="radio" name="c_${esc(c.key)}" value="${v}" data-change="imp-choice" data-key="${esc(c.key)}" ${how === v ? 'checked' : ''}><span>${l}</span></label>`;
+    return `<div class="clash"><p><b>${day(c.mine)}</b> · ${esc(when(c.mine))}</p>
+      <table class="tbl"><thead><tr><th></th><th>Yours</th><th>In the file</th></tr></thead><tbody>
+      ${c.diff.map((x) => `<tr><td>${x.key === 'miles' ? (unit() === 'km' ? 'Kilometres' : 'Miles') : DIFF_LABELS[x.key]}</td><td>${show(x.key, x.mine)}</td><td>${show(x.key, x.theirs)}</td></tr>`).join('')}
+      </tbody></table>
+      <div class="seg-ctl radio">${opt('mine', 'Keep mine')}${opt('theirs', 'Use theirs')}${opt('fill', 'Fill blanks')}</div></div>`;
+  };
+  const changes = plan.clashes.filter((c) => ['theirs', 'fill'].includes(choices[c.key])).length;
+  const totals = planTotals(state, plan);
+  const button = plan.waiting ? 'Answer the questions above first'
+    : plan.fresh.length || changes ? [plan.fresh.length ? `Add ${plural(plan.fresh.length, 'shift')}` : '', changes ? `${plan.fresh.length ? 'change' : 'Change'} ${changes}` : ''].filter(Boolean).join(' and ') : 'Nothing to add';
+  const top = keepScroll ? $sheet.querySelector('.sheet').scrollTop : 0;
+  openSheet(`<p class="eyebrow">Add shifts from a file</p><h2>Check before adding</h2>
+    <p class="fine">${esc(name)}. Nothing is saved yet.</p>
+    ${plan.askJobs.map(pickJob).join('')}
+    ${plan.askTypes.map(pickType).join('')}
+    ${plan.waiting ? '' : `<table class="tbl" id="imp-counts"><tbody>
+      <tr class="best"><td>New shifts</td><td>${plan.fresh.length}</td></tr>
+      <tr><td>Already there</td><td>${plan.same.length}</td></tr>
+      <tr><td>Clash with yours</td><td>${plan.clashes.length}</td></tr>
+      <tr><td>Can't be added</td><td>${plan.bad.length}</td></tr>
+      ${plan.left ? `<tr><td>Left out by you</td><td>${plan.left}</td></tr>` : ''}
+    </tbody></table>
+    ${plan.fresh.length ? `<p class="fine">The new shifts come to ${fmtHours(totals.hours)} and ${money(totals.total)}, using each job's pay rates on the day.${plan.ownRate ? ` ${plural(plan.ownRate, 'shift')} ${plan.ownRate === 1 ? 'has its' : 'have their'} own hourly rate in the file, which is kept.` : ''}</p>
+      ${plan.newJobs.length ? `<p class="callout">${icon('coin')} <span>${esc(plan.newJobs.map((j) => j.name).join(', '))} will be added as a new job. Check its pay rates afterwards.</span></p>` : ''}
+      <details><summary>See the new shifts</summary>${list(plan.fresh.map((f) => line(f.shift)))}</details>` : ''}
+    ${plan.bad.length ? `<h3 class="form-sec">Can't be added</h3><div id="imp-bad">${list(plan.bad.map((b) => `<li><b>${esc(b.row)}</b>: ${esc(b.why)}</li>`))}</div>` : ''}
+    ${plan.clashes.length ? `<h3 class="form-sec">Clashes</h3><p class="fine">These are already on your phone but the file says something different. Yours is kept unless you choose otherwise. Anything blank in the file never wipes yours.</p>${plan.clashes.map(clash).join('')}` : ''}`}
+    <button class="btn primary block" data-action="imp-go" ${plan.waiting || !(plan.fresh.length || changes) ? 'disabled' : ''}>${button}</button>
+    <button class="btn ghost block" data-action="close-sheet">Cancel</button>`);
+  $sheet.querySelector('.sheet').scrollTop = top;
+}
+
+async function undoLastImport() {
+  await snapshot('Before undoing added shifts', true);
+  let r;
+  update((st) => { r = undoImport(st); });
+  render();
+  toast(`${[r.removed ? `${plural(r.removed, 'shift')} taken out` : '', r.restored ? `${r.restored} put back as before` : '', r.kept ? `${r.kept} kept, as you've changed ${r.kept === 1 ? 'it' : 'them'} since` : ''].filter(Boolean).join(', ') || 'Nothing to undo'}`);
+}
+const undoImportText = (l) => {
+  const n = Object.keys(l.added).length;
+  return `Undo adding from ${l.file} (${[n ? plural(n, 'shift') : '', l.changed.length ? `${l.changed.length} changed` : ''].filter(Boolean).join(', ')})`;
+};
 
 // ---------- sheets / forms ----------
 // Closing waits for the slide-down before emptying the sheet. Opening another sheet in that
@@ -1143,7 +1633,7 @@ const TYPE_PRESETS = [
   { name: 'Close', icon: 'lock', start: '17:00', end: '23:00', color: '#e5484d' },
   { name: 'Lunch', icon: 'sun', start: '11:00', end: '15:00', color: '#12a594' },
   { name: 'Double', icon: 'pizza', start: '11:00', end: '23:00', color: '#f76b15' },
-  { name: 'Annual leave', icon: 'palm', allDay: true, off: true, color: '#46a758', reminder: 'none' },
+  { name: 'Annual leave', icon: 'palm', allDay: true, off: true, holiday: true, color: '#46a758', reminder: 'none' },
   { name: 'Sick', icon: 'plus', allDay: true, off: true, color: '#8d8d8d', reminder: 'none' },
   { name: 'Appointment', icon: 'clock', start: '10:00', end: '11:00', off: true, color: '#0090ff', reminder: '60' },
 ];
@@ -1169,6 +1659,8 @@ function templateForm(t, preset) {
         ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
       </div>
       <label class="toggle"><input type="checkbox" name="paid" ${x.off ? '' : 'checked'}> Counts as paid work (turn off for leave, sick days, appointments)</label>
+      <div data-type-hours>${field('Hours paid for the day', `<input name="paidHours" type="number" inputmode="decimal" step="any" min="0" max="24" value="${x.paidHours ?? ''}" placeholder="counts as 0 until filled in">`)}</div>
+      <label class="toggle" data-type-holiday><input type="checkbox" name="holiday" ${x.holiday ? 'checked' : ''}> Comes off my holiday allowance</label>
       ${field('Reminder (in your phone calendar)', `<select name="reminder">${reminderOptions(x.reminder ?? '60')}</select>`)}
       <button class="btn primary block" type="submit">Save</button>
       ${t ? `<button class="btn danger-ghost block" type="button" data-action="delete-template" data-id="${t.id}">Delete shift type</button>` : ''}
@@ -1179,6 +1671,8 @@ function refreshTypePreview(form) {
   const color = form.elements.color?.value || COLORS[0];
   form.style.setProperty('--c', color);
   form.querySelector('[data-times]').hidden = form.elements.allDay.checked;
+  form.querySelector('[data-type-hours]').hidden = !form.elements.allDay.checked || !form.elements.paid.checked;
+  form.querySelector('[data-type-holiday]').hidden = form.elements.paid.checked;
   const icon = form.elements.icon?.value;
   const label = form.elements.short.value || (form.elements.allDay.checked ? form.elements.name.value : form.elements.start.value) || 'Preview';
   const name = form.elements.name.value;
@@ -1226,6 +1720,8 @@ function shiftForm(s, date, quick = false) {
         ${field('End', live ? '<input disabled value="running">' : `<input name="end" type="time" required value="${s && !live ? hhmm(times.end) : x.end}">`)}
         ${field('Break (min)', `<input name="breakMins" type="number" inputmode="numeric" min="0" value="${num(x.breakMins)}">`)}
       </div>
+      <div data-paid-hours ${x.allDay && !x.off ? '' : 'hidden'}>${field('Hours paid', `<input name="paidHours" type="number" inputmode="decimal" step="any" min="0" max="24" value="${x.paidHours ?? ''}" placeholder="counts as 0 until filled in">`)}</div>
+      <div data-leave ${x.off && x.holiday && tracksHoliday(job) ? '' : 'hidden'}>${field('Off your holiday allowance', `<input name="leave" type="number" inputmode="decimal" step="any" min="0" value="${x.leave === undefined ? '' : round2(num(x.leave))}" placeholder="usual amount">`)}</div>
       ${quick ? '' : deliveryFields}
       <div class="two">
         ${field(`Hourly rate (blank = ${money(ratesOn(job, x.date).rate)})`, moneyInput('rate', x.rate, ''))}
@@ -1234,6 +1730,7 @@ function shiftForm(s, date, quick = false) {
       ${field('Notes', `<textarea name="notes" rows="2">${esc(x.notes || '')}</textarea>`)}
       ${isNew ? field('Repeat weekly', `<select name="repeat">${[0, 1, 2, 3, 4, 6, 8, 12, 26].map((n) => `<option value="${n}">${n ? `for ${n} more week${n > 1 ? 's' : ''}` : "Don't repeat"}</option>`).join('')}</select>`) : ''}
       </div>
+      ${s?.importedFrom ? `<p class="fine" id="shift-source">${esc(importSource(s))}</p>` : ''}
       ${quick ? '<button type="button" class="link" data-action="expand-form">Change times or notes</button>' : ''}
       <button class="btn primary block" type="submit">Save</button>
       ${quick ? `<button class="btn ghost block" type="button" data-action="skip-details" data-id="${s.id}">I didn't work this one</button>` : ''}
@@ -1261,6 +1758,8 @@ function finishShift() {
   const undo = { start: s.start, end: s.end, live: state.live };
   update((st) => finishLive(st, new Date()));
   navigator.vibrate?.([20, 40, 20]);
+  driveDue();
+  if (isNative) driveBackup(); // again once the last bits are filled in
   wrapUpForm(s, undo);
 }
 
@@ -1434,12 +1933,21 @@ const forms = {
       name: fd.get('name').trim(), short: fd.get('short').trim(), jobId: fd.get('jobId'), icon: fd.get('icon') || 'none',
       allDay: fd.get('allDay') === 'on', off: fd.get('paid') !== 'on', reminder: fd.get('reminder'),
       start: fd.get('start') || '09:00', end: fd.get('end') || '17:00', breakMins: num(fd.get('breakMins')), color: fd.get('color') || COLORS[0],
+      holiday: fd.get('paid') !== 'on' && fd.get('holiday') === 'on', paidHours: fd.get('paidHours') ? num(fd.get('paidHours')) : undefined,
     };
     update((st) => {
       if (id) {
         Object.assign(st.templates.find((t) => t.id === id), data);
         // Keep future shifts of this type in step with its all-day / paid settings.
-        st.shifts.forEach((s) => { if (s.templateId === id && !isWorked(s) && !s.actualStart) Object.assign(s, { allDay: data.allDay, off: data.off }); });
+        // Shifts already worked keep their pay; whether days off come off the allowance applies to all of them.
+        st.shifts.forEach((s) => {
+          if (s.templateId !== id) return;
+          if ((s.off || !isWorked(s)) && !s.actualStart) {
+            Object.assign(s, { allDay: data.allDay, off: s.date >= todayKey() ? data.off : s.off });
+            s.holiday = !!s.off && data.holiday;
+          }
+          if (s.allDay && !s.off && !isWorked(s) && data.paidHours !== undefined) s.paidHours = data.paidHours;
+        });
       } else st.templates.push({ id: uid(), ...data });
     });
     closeSheet();
@@ -1464,6 +1972,13 @@ const forms = {
     const tpl = templateById(data.templateId);
     data.allDay = !!tpl?.allDay;
     data.off = !!tpl?.off;
+    // A leave day whose type was deleted, or that was booked from the Holiday page, stays leave.
+    if (!tpl && existing?.holiday && existing.off) Object.assign(data, { allDay: existing.allDay, off: true });
+    data.holiday = data.off && (tpl ? !!tpl.holiday : !!existing?.holiday);
+    data.leave = data.holiday && fd.get('leave') !== '' ? num(fd.get('leave')) : undefined;
+    // Left as it was (its stored share can have more decimals than the box shows).
+    if (data.leave !== undefined && existing?.leave !== undefined && data.leave === round2(existing.leave)) data.leave = existing.leave;
+    data.paidHours = data.allDay && !data.off && fd.get('paidHours') !== '' ? num(fd.get('paidHours')) : undefined;
     if (job?.delivery && !data.off) data.delivery = readDelivery(fd, existing?.delivery);
     const wasMissing = existing && !num(existing.delivery?.count) && num(data.delivery?.count);
     update((st) => {
@@ -1481,12 +1996,104 @@ const forms = {
         for (let i = 0; i <= n; i++) st.shifts.push({ id: uid(), ...data, date: dateKey(addDays(parseKey(data.date), 7 * i)) });
       }
     });
+    if (data.paidHours !== undefined || !data.allDay || data.off) update(() => { if (existing) delete existing.was24; });
     closeSheet();
     if (wasMissing) {
       const p = shiftPay(existing, job);
       const left = needsDetails().length;
       toast(`Logged: ${money(p.total)}${left ? ` · ${left} to go` : ' · all caught up'}`);
     } else toast('Saved');
+    if (data.holiday) leaveAdded(data.jobId, [data.date]);
+  },
+  holiday(fd, form) {
+    const job = jobById(form.dataset.id);
+    const opt = (k) => (fd.get(k) === '' || fd.get(k) === null ? undefined : num(fd.get(k)));
+    const yearEnd = `${String(num(fd.get('endMonth'))).padStart(2, '0')}-${String(num(fd.get('endDay'))).padStart(2, '0')}`;
+    const tos = fd.getAll('bl_to');
+    const notes = fd.getAll('bl_note');
+    const blocked = fd.getAll('bl_from').map((from, i) => ({ from, to: tos[i] && tos[i] > from ? tos[i] : from, note: notes[i].trim() })).filter((b) => b.from).sort((a, b) => a.from.localeCompare(b.from));
+    const old = job.holiday || {};
+    const year = holidayYear(yearEnd, todayKey());
+    const allowance = num(fd.get('allowance'));
+    const first = !tracksHoliday(job);
+    update((st) => {
+      // Last year's record stays as it was: only this year on follows the new settings.
+      if (!first) st.shifts.forEach((s) => { if (isLeave(s, job) && s.date < year.start && s.leave === undefined) s.leave = leaveAmount(s, job); });
+      job.holiday = {
+        ...old, yearEnd, unit: fd.get('unit'), hoursPerDay: opt('hoursPerDay'), count: fd.get('count'), workDays: fd.getAll('workDay').map(Number),
+        maxRun: opt('maxRun'), maxInPeriod: opt('maxInPeriod'), periodMonths: opt('periodMonths'), warnDays: opt('warnDays'), blocked,
+        allowances: allowanceFor(old, year) === allowance && old.yearEnd === yearEnd ? old.allowances : withAllowance(old.allowances, allowance, year),
+      };
+    });
+    holidaySheet(job.id);
+    toast(first ? 'Holiday tracking is on' : 'Saved');
+  },
+  carry(fd, form) {
+    const { id, year } = form.dataset;
+    update(() => {
+      const h = jobById(id).holiday;
+      h.carry = { ...h.carry, [year]: num(fd.get('carry')) };
+    });
+    holidaySheet(id, year);
+    toast('Saved');
+  },
+  leave(fd, form) {
+    const draft = leaveDraft(form);
+    if (!draft?.auto.length) return;
+    const list = withTotal(draft, fd.get('amount'));
+    const jobId = draft.job.id;
+    update((st) => {
+      let t = leaveType(jobId);
+      if (!t) {
+        t = { id: uid(), short: '', jobId, start: '09:00', end: '17:00', breakMins: 0, ...TYPE_PRESETS.find((x) => x.holiday) };
+        st.templates.push(t);
+      }
+      st.shifts.push(...list.map((s) => ({ ...s, templateId: t.id })));
+    });
+    holidaySheet(jobId, holidayYear(draft.job.holiday.yearEnd, list[0].date).end);
+    toast(`${plural(list.length, 'day')} added to your calendar`);
+  },
+  'edit-leave'(fd, form) {
+    update((st) => st.shifts.forEach((s) => {
+      const v = fd.get(`d_${s.id}`);
+      if (v === null) return;
+      if (v === '') delete s.leave;
+      else if (s.leave === undefined || num(v) !== round2(s.leave)) s.leave = num(v);
+    }));
+    holidaySheet(form.dataset.id, form.dataset.year);
+    toast('Saved');
+  },
+  'holiday-pay'(fd, form) {
+    const e = readHolidayPay(form);
+    if (!e.date) return toast('Pick the date it lands on.');
+    if (!holidayPayAmount(e, jobById(e.jobId))) return toast('Put in the amount or the hours.');
+    const id = form.dataset.id;
+    update((st) => {
+      st.holidayPay ||= [];
+      const old = st.holidayPay.find((x) => x.id === id);
+      if (old) {
+        if (old.jobId !== e.jobId && st.received) {
+          const from = `${old.jobId}:holiday:${id}`;
+          if (st.received[from] !== undefined) st.received[`${e.jobId}:holiday:${id}`] = st.received[from];
+          delete st.received[from];
+        }
+        Object.assign(old, e);
+      } else st.holidayPay.push({ id: uid(), ...e });
+    });
+    closeSheet();
+    toast(`Holiday pay saved for ${fmtDate(parseKey(e.date))}`);
+  },
+  'paid-hours'(fd) {
+    let n = 0;
+    update((st) => st.shifts.forEach((s) => {
+      const v = fd.get(`h_${s.id}`);
+      if (!v) return;
+      s.paidHours = num(v);
+      delete s.was24;
+      n++;
+    }));
+    closeSheet();
+    if (n) toast(`${plural(n, 'shift')} updated`);
   },
   tip(fd, form) {
     const amount = round2(num(fd.get('amount')));
@@ -1529,6 +2136,7 @@ const forms = {
       s.breakMins = num(fd.get('breakMins'));
       if (job?.delivery) s.delivery = readDelivery(fd, s.delivery);
     });
+    driveDue();
     driveBackup({ tap: true }).then((ok) => ok && toast('Backed up to Google Drive'));
     wrapped(s, records(s.id));
   },
@@ -1548,6 +2156,7 @@ const actions = {
       st.jobs = st.jobs.filter((j) => j.id !== id);
       st.templates = st.templates.filter((t) => t.jobId !== id);
       st.shifts = st.shifts.filter((s) => s.jobId !== id);
+      st.holidayPay = (st.holidayPay || []).filter((e) => e.jobId !== id);
       if (st.live && !st.shifts.some((s) => s.id === st.live.shiftId)) st.live = null;
     });
     closeSheet();
@@ -1559,6 +2168,34 @@ const actions = {
   },
   'rc-remove': (el) => el.closest('.rc-row').remove(),
   'new-template': () => templateForm(),
+  holiday: (el) => holidaySheet(el.dataset.id),
+  'holiday-settings': (el) => holidaySettings(el.dataset.id),
+  'holiday-off': (el) => {
+    if (!confirm('Stop tracking holiday for this job? Your allowance and rules are removed. Time off already on your calendar stays.')) return;
+    update(() => delete jobById(el.dataset.id).holiday);
+    closeSheet();
+  },
+  'bl-add': () => document.getElementById('bl-list').insertAdjacentHTML('beforeend', blockedRow()),
+  'book-leave': (el) => bookLeaveSheet(el.dataset.id),
+  'edit-leave': (el) => editLeaveSheet(el.dataset.id, el.dataset.from, el.dataset.to, el.dataset.year),
+  'delete-leave': (el) => {
+    if (!confirm('Remove this time off from your calendar?')) return;
+    const { id, from, to, year } = el.dataset;
+    const job = jobById(id);
+    update((st) => (st.shifts = st.shifts.filter((s) => !(isLeave(s, job) && s.date >= from && s.date <= to))));
+    holidaySheet(id, year);
+  },
+  'holiday-pay': (el) => holidayPaySheet(state.holidayPay?.find((e) => e.id === el.dataset.id), el.dataset.job),
+  'delete-holiday-pay': (el) => {
+    if (!confirm('Delete this holiday pay?')) return;
+    update((st) => {
+      const e = st.holidayPay.find((x) => x.id === el.dataset.id);
+      st.holidayPay = st.holidayPay.filter((x) => x !== e);
+      if (e && st.received) delete st.received[`${e.jobId}:holiday:${e.id}`];
+    });
+    closeSheet();
+  },
+  'paid-hours': () => paidHoursSheet(),
   'type-preset': (el) => templateForm(null, TYPE_PRESETS[Number(el.dataset.i)]),
   'sync-calendar': () => calendarSheet(),
   'do-export-ics': () => {
@@ -1600,12 +2237,14 @@ const actions = {
     const s = shiftById(el.dataset.id);
     const date = prompt('Copy to which date? (YYYY-MM-DD)', dateKey(addDays(parseKey(s.date), 7)));
     if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
-    update((st) => st.shifts.push({ id: uid(), jobId: s.jobId, templateId: s.templateId, date, start: s.start, end: s.end, breakMins: s.breakMins, rate: s.rate, notes: s.notes }));
+    update((st) => st.shifts.push({ id: uid(), jobId: s.jobId, templateId: s.templateId, date, start: s.start, end: s.end, breakMins: s.breakMins, rate: s.rate, notes: s.notes, ...typeFields(s) }));
     closeSheet();
     toast(`Copied to ${fmtDate(parseKey(date))}`);
   },
   'add-template-shift': (el) => {
-    update((st) => st.shifts.push(shiftFromTemplate(templateById(el.dataset.id), el.dataset.date)));
+    const t = templateById(el.dataset.id);
+    update((st) => st.shifts.push(shiftFromTemplate(t, el.dataset.date)));
+    if (t.off && t.holiday) leaveAdded(t.jobId, [el.dataset.date]);
     openDay(el.dataset.date);
   },
   'clock-in': (el) => {
@@ -1728,7 +2367,7 @@ const actions = {
   'mileage-tax': (el) => mileageTaxSheet(num(el.dataset.year)),
   'mileage-log': (el) => {
     const y = num(el.dataset.year);
-    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById(), taxRate()), 'text/csv');
+    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById()), 'text/csv');
   },
   'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(true); },
   'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(true); },
@@ -1759,7 +2398,7 @@ const actions = {
       if (!e.cancelled) toast(e.message);
       return;
     }
-    update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null }));
+    update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null, needsTap: false }));
     closeSheet();
     if (!(await driveBackup({ quiet: false })) && !state.shifts.length) toast('Connected. WorkMate will back up after your first shift.');
   },
@@ -1767,16 +2406,21 @@ const actions = {
   'drive-off': () => {
     if (!confirm('Stop backing up to Google Drive? Backups already in your Drive stay there.')) return;
     forgetToken();
-    update((st) => (st.settings.drive = { ...st.settings.drive, on: false, problem: null }));
+    update((st) => (st.settings.drive = { ...st.settings.drive, on: false, problem: null, needsTap: false, due: null }));
     toast('Google Drive backups stopped');
   },
   'drive-restore': async () => {
     try {
       if (!window.google?.accounts?.oauth2) await loadGoogle();
-      await getToken({ tap: true });
+      // In the app, someone who hasn't connected yet picks which Google account their backups are in.
+      await getToken({ tap: true, consent: isNative && !driveOn() });
       const { files } = await listBackups();
+      // The last 14 days with a backup. A day can have one from the app and one from the web version.
+      const days = [...new Set(files.map((f) => parseBackupName(f.name).day))].slice(0, 14);
+      const recent = files.filter((f) => days.includes(parseBackupName(f.name).day));
+      const mixed = new Set(files.map((f) => parseBackupName(f.name).app)).size > 1;
       openSheet(`<p class="eyebrow">Google Drive</p><h2>Pick a backup</h2>
-        ${files.length ? files.slice(0, 14).map((f, i) => `<button class="row" data-action="drive-restore-file" data-id="${esc(f.id)}"><span class="grow"><span class="title">${fmtDate(new Date(f.modifiedTime), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · ${fmtTime(new Date(f.modifiedTime))}</span><span class="sub">${i ? esc(f.name) : 'Newest'}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">No WorkMate backups in this Google account yet. Check you picked the same Google account as on your old phone.</p>'}`);
+        ${files.length ? recent.map((f, i) => `<button class="row" data-action="drive-restore-file" data-id="${esc(f.id)}"><span class="grow"><span class="title">${fmtDate(new Date(f.modifiedTime), { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })} · ${fmtTime(new Date(f.modifiedTime))}</span><span class="sub">${i ? esc(f.name) : 'Newest'}${mixed ? ` · ${parseBackupName(f.name).app ? 'Android app' : 'web version'}` : ''}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">No WorkMate backups in this Google account yet. Check you picked the same Google account as on your old phone.</p>'}`);
     } catch (e) {
       if (!e.cancelled) toast(e.message);
     }
@@ -1786,7 +2430,7 @@ const actions = {
       const data = await downloadBackup(el.dataset.id);
       if (await restoreData(data, 'this Google Drive backup')) {
         // They use Drive, so keep backing up there on this phone.
-        update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null }));
+        update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null, needsTap: false }));
         closeSheet();
       }
     } catch (e) {
@@ -1821,6 +2465,30 @@ const actions = {
     }
   },
   import: () => document.getElementById('import-file').click(),
+  'add-file': () => addFileSheet(),
+  'pick-add-file': () => document.getElementById('add-file').click(),
+  'csv-template': () => download('workmate-blank-template.csv', csvTemplate(), 'text/csv'),
+  'imp-go': async (el) => {
+    if (!ui.imp) return;
+    el.disabled = true;
+    await snapshot('Before adding shifts from a file', true);
+    // Worked out again from what's saved now, in case a shift was finished while the preview was open.
+    const plan = planNow();
+    if (plan.waiting) return importPreview(true);
+    let r;
+    update((st) => { r = applyImport(st, plan, ui.imp.choices, { file: ui.imp.name, kind: ui.imp.file.kind }); });
+    ui.imp = null;
+    closeSheet();
+    render();
+    toast([r.added ? `${plural(r.added, 'shift')} added` : '', r.changed ? `${r.changed} changed` : ''].filter(Boolean).join(', ') || 'Nothing added', r.added || r.changed ? { label: 'Undo', fn: undoLastImport } : undefined);
+    if (driveOn() && (r.added || r.changed)) {
+      driveDue();
+      driveBackup({ quiet: true });
+    }
+  },
+  'undo-import': () => {
+    if (confirm(`${undoImportText(state.lastImport)}? Shifts you've changed since are kept.`)) undoLastImport();
+  },
   reset: async () => {
     if (!confirm('Erase ALL WorkMate data on this phone? Save a backup first if unsure.')) return;
     if (prompt('Type ERASE to confirm') !== 'ERASE') return;
@@ -1858,6 +2526,12 @@ document.addEventListener('input', (e) => {
   if (form) refreshSchedules(form);
   const tf = e.target.closest('form[data-form="template"]');
   if (tf) refreshTypePreview(tf);
+  const hp = e.target.closest('form[data-form="holiday-pay"]');
+  if (hp) refreshHolidayPayForm(hp);
+  const lf = e.target.closest('form[data-form="leave"]');
+  if (lf) refreshLeaveForm(lf, e.target.name !== 'amount');
+  const hf = e.target.closest('form[data-form="holiday"]');
+  if (hf) refreshHolidayForm(hf);
 });
 
 document.addEventListener('change', (e) => {
@@ -1869,13 +2543,44 @@ document.addEventListener('change', (e) => {
   const el = e.target.closest('[data-change]');
   if (!el) return;
   switch (el.dataset.change) {
+    case 'holiday-year':
+      holidaySheet(el.dataset.id, el.value);
+      break;
+    case 'holiday-pay-job':
+      holidayPaySheet(null, el.value);
+      break;
+    case 'imp-job':
+    case 'imp-type':
+      ui.imp.map[el.dataset.change === 'imp-job' ? 'jobs' : 'types'][el.dataset.key] = el.value || undefined;
+      importPreview(true);
+      break;
+    case 'imp-choice':
+      ui.imp.choices[el.dataset.key] = el.value;
+      importPreview(true);
+      break;
     case 'mileage-year':
       mileageTaxSheet(num(el.value));
       break;
-    case 'tax-rate':
-      update((st) => (st.settings.taxRate = num(el.value)));
+    case 'tax-region':
+      update((st) => (st.settings.taxRegion = el.value));
       mileageTaxSheet(ui.taxYear);
       break;
+    case 'tax-none':
+    case 'tax-detail': {
+      const [k, v] = el.dataset.change === 'tax-none' ? ['noTax', el.checked] : [el.dataset.key, el.value === '' ? '' : Math.max(0, num(el.value))];
+      update((st) => {
+        const y = { ...(st.settings.taxYears?.[ui.taxYear] || {}), [k]: v };
+        if (v === '' || v === false) delete y[k];
+        st.settings.taxYears = { ...st.settings.taxYears, [ui.taxYear]: y };
+      });
+      if (el.dataset.change === 'tax-detail') refreshMileageTax(ui.taxYear);
+      else {
+        const top = $sheet.querySelector('.sheet').scrollTop;
+        mileageTaxSheet(ui.taxYear);
+        $sheet.querySelector('.sheet').scrollTop = top;
+      }
+      break;
+    }
     case 'setting': {
       const k = el.dataset.key;
       const v = k === 'weekStart' ? Number(el.value) : k === 'weeklyGoal' ? (el.value === '' ? undefined : num(el.value)) : el.value;
@@ -1915,6 +2620,9 @@ document.addEventListener('change', (e) => {
       f.jobId.value = t.jobId;
       document.getElementById('shift-del').hidden = !jobById(t.jobId)?.delivery || !!t.off;
       f.querySelector('[data-shift-times]').hidden = !!t.allDay;
+      f.querySelector('[data-paid-hours]').hidden = !t.allDay || !!t.off;
+      if (t.paidHours !== undefined) f.paidHours.value = t.paidHours;
+      f.querySelector('[data-leave]').hidden = !(t.off && t.holiday && tracksHoliday(jobById(t.jobId)));
       break;
     }
     case 'stats-job':
@@ -1922,6 +2630,12 @@ document.addEventListener('change', (e) => {
       render();
       break;
   }
+});
+
+document.getElementById('add-file').addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (file) openAddFile(file);
 });
 
 document.getElementById('import-file').addEventListener('change', async (e) => {
@@ -1982,6 +2696,10 @@ function runQueue() {
     if (!notes.length) return null;
     let res;
     update((st) => (res = applyQueued(st, notes)));
+    if (res.finished) {
+      driveDue();
+      if (isNative) driveBackup();
+    }
     if (res.drops && !res.finished) toast(`${plural(res.drops, 'drop')} added from the notification`);
     return res;
   }).finally(() => {
@@ -2033,6 +2751,11 @@ window.addEventListener('workmate:save-error', () => toast("Couldn't save. Your 
 snapshot('Daily');
 if (driveAvailable() && navigator.onLine && (driveOn() || !state.jobs.length)) loadGoogle().catch(() => {});
 driveBackupIfDue();
+if (isNative) {
+  // A backup that couldn't be sent: try when the signal comes back, and every few minutes while open.
+  window.addEventListener('online', driveBackupIfDue);
+  setInterval(() => { if (!document.hidden && state.settings.drive?.due) driveBackupIfDue(); }, 5 * 60e3);
+}
 (isNative ? Promise.resolve(true) : requestPersist()).then((p) => {
   ui.persisted = p;
   if (ui.view === 'settings') render();

@@ -11,7 +11,7 @@
 
 const KEY = 'workmate.v1';
 const listeners = new Set();
-const SCHEMA = 2;
+const SCHEMA = 5;
 let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
@@ -30,7 +30,9 @@ export function defaults() {
     templates: [],
     shifts: [],
     received: {},
+    holidayPay: [], // see js/holiday.js
     live: null, // { shiftId }
+    lastImport: null, // what the last "Add shifts from a file" did, so it can be undone (see importer.js)
   };
 }
 
@@ -171,16 +173,53 @@ function migrateTemplate(t) {
   return swap && t.icon === swap[0] ? { ...t, icon: swap[1] } : t;
 }
 
+// Holiday tracking (December 2026): an unpaid shift type called Annual leave or Holiday counts
+// towards the allowance, and so do the days already on the calendar with it.
+const HOLIDAY_NAME = /^\s*(annual leave|holidays?|leave)\s*$/i;
+const migrateHolidayType = (t) => (t && !('holiday' in t) ? { ...t, holiday: !!t.off && HOLIDAY_NAME.test(t.name || '') } : t);
+function migrateShift(s, templates, version) {
+  const out = { ...s };
+  if (s.off && !('holiday' in s) && templates.some((t) => t?.id === s.templateId && t.holiday)) out.holiday = true;
+  // All-day paid shifts used to count as 24 hours. Mark the old ones, so the app can say whose totals moved.
+  if (!(version >= 3) && s.allDay && !s.off && s.paidHours === undefined) out.was24 = true;
+  return out;
+}
+
+// Backups made before December 2026 don't say whether a Google Drive backup is due (`due`: when it
+// became due, or null) or whether Google needs a tap first.
+function migrateDrive(settings) {
+  const v = settings.drive;
+  if (!v || typeof v !== 'object') return settings;
+  return { ...settings, drive: { ...v, due: typeof v.due === 'string' ? v.due : null, needsTap: v.needsTap === true } };
+}
+
+// The mileage estimate used to ask for a tax rate. It now works the rate out from pay, and only needs to
+// know whether Scottish rates apply. `taxYears` holds what the driver typed in for each tax year.
+function migrateTax(settings) {
+  const { taxRate, ...rest } = settings;
+  const ok = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  const years = Object.entries(ok(rest.taxYears) ? rest.taxYears : {}).filter(([y, v]) => /^\d{4}$/.test(y) && ok(v));
+  const region = ['uk', 'scotland'].includes(rest.taxRegion) ? rest.taxRegion : [19, 21, 42].includes(Number(taxRate)) ? 'scotland' : 'uk';
+  return { ...rest, taxRegion: region, taxYears: Object.fromEntries(years) };
+}
+
+// Undo for the last import only works if its note is whole; without one there's just nothing to undo.
+const obj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const migrateImport = (v) => (obj(v) && obj(v.added) && obj(v.jobs) && obj(v.templates) && Array.isArray(v.changed) && v.changed.every((c) => obj(c?.before) && c.before.id) ? v : null);
+
 export function migrate(data) {
   const d = defaults();
+  const templates = Array.isArray(data?.templates) ? data.templates.map(migrateTemplate).map(migrateHolidayType) : [];
   const out = {
     ...d,
     ...data,
     version: SCHEMA,
-    settings: { ...d.settings, ...(data?.settings || {}) },
+    settings: migrateTax(migrateDrive({ ...d.settings, ...(data?.settings || {}) })),
     jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
-    templates: Array.isArray(data?.templates) ? data.templates.map(migrateTemplate) : [],
-    shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)) : [],
+    templates,
+    shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)).map((s) => migrateShift(s, templates, data.version)) : [],
+    holidayPay: Array.isArray(data?.holidayPay) ? data.holidayPay.filter((e) => e && e.id && /^\d{4}-\d{2}-\d{2}$/.test(e.date)) : [],
+    lastImport: migrateImport(data?.lastImport),
     received: data?.received && typeof data.received === 'object' ? data.received : {},
   };
   // A live marker pointing at a shift that no longer exists would break the Today screen.

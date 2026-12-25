@@ -1,6 +1,8 @@
 // Pure calculations: hours, pay and summaries. No DOM access here.
 import { atTime, addDays, parseKey, dateKey, num, round2 } from './util.js';
 
+const isSet = (v) => v !== undefined && v !== null && v !== '';
+
 /** Start/end Date of a shift. Uses clocked times when present, otherwise scheduled. */
 export function shiftTimes(shift, now = new Date()) {
   if (shift.allDay) {
@@ -20,10 +22,14 @@ export function shiftTimes(shift, now = new Date()) {
 
 export function shiftHours(shift, now) {
   if (shift.off) return 0;
+  if (shift.allDay) return Math.max(0, num(shift.paidHours)); // an all-day shift has no clock times to count
   const { start, end } = shiftTimes(shift, now);
   const h = (end - start) / 36e5 - num(shift.breakMins) / 60;
   return Math.max(0, h);
 }
+
+/** An all-day shift marked as paid work that doesn't say how many hours are paid (it counts as 0). */
+export const needsPaidHours = (s) => !!s.allDay && !s.off && !isSet(s.paidHours);
 
 export function deliveryMiles(d) {
   if (!d) return 0;
@@ -34,7 +40,6 @@ export function deliveryMiles(d) {
 }
 
 const RATE_KEYS = ['rate', 'perDelivery', 'perMile', 'farExtra'];
-const isSet = (v) => v !== undefined && v !== null && v !== '';
 
 /** A job's pay rates in force on a date: the base rates, overridden by any rate changes dated on or before it. */
 export function ratesOn(job, date) {

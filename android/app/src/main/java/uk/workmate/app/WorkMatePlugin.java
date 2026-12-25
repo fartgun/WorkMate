@@ -1,9 +1,14 @@
 package uk.workmate.app;
 
 import android.Manifest;
+import android.app.Activity;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
+import androidx.activity.result.ActivityResult;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSArray;
@@ -14,24 +19,37 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 import com.getcapacitor.annotation.Permission;
 import com.getcapacitor.annotation.PermissionCallback;
+import com.google.android.gms.auth.api.identity.AuthorizationRequest;
+import com.google.android.gms.auth.api.identity.AuthorizationResult;
+import com.google.android.gms.auth.api.identity.ClearTokenRequest;
+import com.google.android.gms.auth.api.identity.Identity;
+import com.google.android.gms.common.api.ApiException;
+import com.google.android.gms.common.api.CommonStatusCodes;
+import com.google.android.gms.common.api.Scope;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStreamWriter;
 import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** The bits of Android the web app uses: the shift notification, its notes, and sharing files. */
+/** The bits of Android the web app uses: the shift notification, its notes, Google Drive permission, and sharing files. */
 @CapacitorPlugin(name = "WorkMate", permissions = { @Permission(alias = "notifications", strings = { Manifest.permission.POST_NOTIFICATIONS }) })
 public class WorkMatePlugin extends Plugin {
 
     private static WeakReference<WorkMatePlugin> current = new WeakReference<>(null);
     private String pendingWrap;
 
+    private static final String DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+    private ActivityResultLauncher<IntentSenderRequest> askGoogle;
+    private PluginCall askingGoogle; // waiting for the person to answer Google's screen
+
     @Override
     public void load() {
         current = new WeakReference<>(this);
+        askGoogle = bridge.registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), this::googleAnswered);
         pendingWrap = getActivity().getIntent().getStringExtra(ShiftNotice.EXTRA_WRAP);
         getActivity().getIntent().removeExtra(ShiftNotice.EXTRA_WRAP);
     }
@@ -170,6 +188,94 @@ public class WorkMatePlugin extends Plugin {
                 call.reject("Couldn't download the update. Check your signal and try again.");
             }
         }).start();
+    }
+
+    // ---------- Google Drive ----------
+    // Only fetches a short-lived pass from Google; js/drive.js does the backing up. The pass is
+    // handed straight to the web code and never saved or logged ("loggingBehavior" in
+    // capacitor.config.json is off so that Capacitor doesn't log it either).
+
+    /**
+     * { tap, choose } gives { token }, { needsTap }, { cancelled } or { refused }.
+     * Google's screen is only shown when tap is true. choose lets the person pick the account.
+     */
+    @PluginMethod
+    public void driveToken(PluginCall call) {
+        boolean tap = call.getBoolean("tap", false);
+        AuthorizationRequest.Builder request = AuthorizationRequest.builder().setRequestedScopes(Collections.singletonList(new Scope(DRIVE_SCOPE)));
+        if (tap && call.getBoolean("choose", false)) request.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT);
+        Identity.getAuthorizationClient(getActivity())
+            .authorize(request.build())
+            .addOnSuccessListener((result) -> {
+                if (!result.hasResolution()) {
+                    giveToken(call, result);
+                } else if (!tap) {
+                    answer(call, "needsTap");
+                } else {
+                    try {
+                        if (askingGoogle != null) answer(askingGoogle, "cancelled");
+                        askingGoogle = call;
+                        askGoogle.launch(new IntentSenderRequest.Builder(result.getPendingIntent().getIntentSender()).build());
+                    } catch (Exception e) {
+                        askingGoogle = null;
+                        call.reject("Couldn't open Google's sign-in. Try again.");
+                    }
+                }
+            })
+            .addOnFailureListener((e) -> googleFailed(call, e));
+    }
+
+    private void googleAnswered(ActivityResult res) {
+        PluginCall call = askingGoogle;
+        askingGoogle = null;
+        if (call == null) return; // Android closed the app meanwhile: the person can tap again
+        if (res.getData() == null) {
+            if (res.getResultCode() == Activity.RESULT_CANCELED) answer(call, "cancelled");
+            else call.reject("Google sign-in didn't finish. Try again.");
+            return;
+        }
+        try {
+            giveToken(call, Identity.getAuthorizationClient(getActivity()).getAuthorizationResultFromIntent(res.getData()));
+        } catch (ApiException e) {
+            googleFailed(call, e);
+        }
+    }
+
+    private void giveToken(PluginCall call, AuthorizationResult result) {
+        if (result.getAccessToken() == null || !result.getGrantedScopes().contains(DRIVE_SCOPE)) {
+            answer(call, "refused");
+            return;
+        }
+        JSObject r = new JSObject();
+        r.put("token", result.getAccessToken());
+        call.resolve(r);
+    }
+
+    private void answer(PluginCall call, String what) {
+        JSObject r = new JSObject();
+        r.put(what, true);
+        call.resolve(r);
+    }
+
+    private void googleFailed(PluginCall call, Exception e) {
+        int code = e instanceof ApiException ? ((ApiException) e).getStatusCode() : -1;
+        if (code == CommonStatusCodes.CANCELED) answer(call, "cancelled");
+        else if (code == CommonStatusCodes.NETWORK_ERROR || code == CommonStatusCodes.TIMEOUT) call.reject("Couldn't reach Google. Check your signal and try again.", "offline");
+        else if (code == CommonStatusCodes.DEVELOPER_ERROR) call.reject("Google doesn't recognise this version of WorkMate, so it can't back up to Drive. Whoever makes WorkMate needs to add it (error 10).");
+        else call.reject("Google sign-in didn't work (error " + code + "). Try again later.");
+    }
+
+    /** Makes Android forget a pass that Google no longer accepts, so the next one is new. */
+    @PluginMethod
+    public void driveForget(PluginCall call) {
+        String token = call.getString("token", "");
+        if (token.isEmpty()) {
+            call.resolve();
+            return;
+        }
+        Identity.getAuthorizationClient(getActivity())
+            .clearToken(ClearTokenRequest.builder().setToken(token).build())
+            .addOnCompleteListener((t) -> call.resolve());
     }
 
     // ---------- files ----------

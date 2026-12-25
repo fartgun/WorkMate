@@ -1,8 +1,8 @@
 // Offline support: cache the app so it opens without signal.
-const CACHE = 'workmate-v10';
+const CACHE = 'workmate-v14';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest',
-  'js/app.js', 'js/calc.js', 'js/util.js', 'js/exporters.js', 'js/pay.js', 'js/icons.js', 'js/store.js', 'js/drive.js', 'js/config.js', 'js/actions.js', 'js/notify.js', 'js/native.js', 'js/tax.js', 'js/update.js', 'fonts/bricolage.woff2',
+  'js/app.js', 'js/calc.js', 'js/util.js', 'js/exporters.js', 'js/importer.js', 'js/pay.js', 'js/holiday.js', 'js/icons.js', 'js/store.js', 'js/drive.js', 'js/config.js', 'js/actions.js', 'js/notify.js', 'js/native.js', 'js/tax.js', 'js/update.js', 'fonts/bricolage.woff2',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
 ];
 
@@ -116,8 +116,17 @@ async function closeTagged(tag, keep) {
   list.forEach((n) => { if (!keep || !keep(n)) n.close(); });
 }
 
-// Draws, updates or removes the notification to match what is saved.
-async function refreshNotice() {
+// Draws, updates or removes the notification to match what is saved. One at a time, in order:
+// if two ran together, one that read the data before a shift was saved could finish last and take
+// the new notification away.
+let redrawing = Promise.resolve();
+function refreshNotice() {
+  const next = redrawing.catch(() => {}).then(redrawNotice);
+  redrawing = next;
+  return next;
+}
+
+async function redrawNotice() {
   const { st, queue } = await readSaved();
   const live = liveNow(st, queue);
   const on = st && st.settings && st.settings.shiftNotice !== false && self.Notification && Notification.permission === 'granted';

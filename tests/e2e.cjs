@@ -23,6 +23,16 @@ function serve() {
 
 const rotaLink = (base, rows) => base + '#add=' + Buffer.from(JSON.stringify({ s: rows })).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
+// Waits for an async check in the page. page.waitForFunction can't do this: it takes the promise
+// itself as a yes and carries on at once.
+async function until(page, fn) {
+  for (let i = 0; i < 200; i++) {
+    if (await page.evaluate(fn)) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Gave up waiting for ${fn}`);
+}
+
 let step = 0;
 async function check(name, fn) {
   step++;
@@ -582,15 +592,16 @@ async function check(name, fn) {
           const qy = url.searchParams.get('q');
           const parent = /'([^']+)' in parents/.exec(qy)?.[1];
           const files = qy.includes('google-apps.folder') ? list.filter((f) => f.folder) : list.filter((f) => f.parents?.includes(parent));
-          return json({ files: files.map(({ id, name, modifiedTime }) => ({ id, name, modifiedTime })) });
+          return json({ files: files.map(({ id, name, modifiedTime, description }) => ({ id, name, modifiedTime, description })) });
         }
         if (req.method() === 'GET') return r.fulfill({ headers: { ...cors, 'Content-Type': 'application/json' }, body: drive.files[id].body });
         if (req.method() === 'DELETE') { delete drive.files[id]; return r.fulfill({ status: 204, headers: cors }); }
         const raw = req.postData();
+        if (req.method() === 'PATCH' && !url.pathname.startsWith('/upload')) { Object.assign(drive.files[id], JSON.parse(raw)); return json({ id }); }
         if (url.pathname === '/drive/v3/files') { const f = { id: `f${++drive.n}`, folder: true, ...JSON.parse(raw) }; drive.files[f.id] = f; return json({ id: f.id }); }
         const parts = raw.split(/--workmate\w+(?:--)?\r?\n?/).filter((x) => x.trim()).map((x) => x.split('\r\n\r\n').slice(1).join('\r\n\r\n').replace(/\r\n$/, ''));
-        const f = id ? drive.files[id] : { id: `f${++drive.n}`, ...JSON.parse(parts[0]) };
-        Object.assign(f, { body: parts[1], modifiedTime: new Date().toISOString() });
+        const f = id ? drive.files[id] : { id: `f${++drive.n}` };
+        Object.assign(f, JSON.parse(parts[0]), { body: parts[1], modifiedTime: new Date().toISOString() });
         drive.files[f.id] = f;
         return json({ id: f.id });
       });
@@ -709,7 +720,7 @@ async function check(name, fn) {
         await np.evaluate(() => navigator.serviceWorker.ready);
         const notes = (tag) => np.evaluate(async (t) => (await (await navigator.serviceWorker.ready).getNotifications({ tag: t })).map((n) => ({ title: n.title, body: n.body, actions: n.actions.map((a) => a.title), data: n.data })), tag);
         await np.evaluate(() => window.workmate.save()); // first save tells the service worker
-        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' })).length === 1);
+        await until(np, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' })).length === 1);
         let [n] = await notes('live-shift');
         assert.equal(n.title, "On shift · Domino's");
         assert.match(n.body, /^3 drops · since /);
@@ -721,10 +732,26 @@ async function check(name, fn) {
           await handleNotice(a, x);
         }, [action, tag]);
 
+        // A redraw that read the data before a shift was saved must not finish last and take the notification away.
+        await sw.evaluate(async () => {
+          const real = readSaved;
+          let first = true;
+          readSaved = async () => {
+            const r = await real();
+            if (!first) return r;
+            first = false;
+            await new Promise((done) => setTimeout(done, 300)); // slow phone
+            return { ...r, st: { ...r.st, live: null } }; // as it was before clocking in
+          };
+          await Promise.all([refreshNotice(), refreshNotice()]);
+          readSaved = real;
+        });
+        assert.equal((await notes('live-shift')).length, 1, 'the newest redraw wins');
+
         // +1 Delivery with the app open: counted straight away, notification updated.
         await press('drop');
         await np.waitForFunction(() => window.workmate.state().shifts[0].delivery.count === 4);
-        await np.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' }))[0]?.body.startsWith('4 drops'));
+        await until(np, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'live-shift' }))[0]?.body.startsWith('4 drops'));
         assert.equal(await np.textContent('#drop-count'), '4');
 
         // +1 Delivery twice with the app closed: added when it opens again.
@@ -759,7 +786,7 @@ async function check(name, fn) {
         assert.equal(st.shifts[0].delivery.count, 6);
         assert.ok(Math.abs(new Date(st.shifts[0].actualEnd) - Date.now()) < 60e3);
         await np2.click('#sheet form[data-form=clockout] button[type=submit]');
-        await np2.waitForFunction(async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'shift-finished' })).length === 0);
+        await until(np2, async () => (await (await navigator.serviceWorker.ready).getNotifications({ tag: 'shift-finished' })).length === 0);
         // Turned off in Settings: no notification on the next shift.
         await np2.keyboard.press('Escape'); // close the shift summary
         await np2.click('.tabbar [data-view=settings]');
@@ -772,7 +799,7 @@ async function check(name, fn) {
       }
     });
 
-    await check('mileage tax back: HMRC amount minus per-drop pay, log for HMRC, tax rate', async () => {
+    await check('mileage tax back: an honest estimate, log for HMRC, boxes for other pay and tax paid', async () => {
       const ctxT = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
       const pt = await newPage(ctxT);
       await pt.clock.install({ time: new Date('2026-12-20T12:00:00Z') });
@@ -780,7 +807,8 @@ async function check(name, fn) {
       await pt.evaluate(() => {
         const data = {
           version: 3,
-          settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Griffin' },
+          // Saved by an older version, which asked for a tax rate instead.
+          settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Sam', taxRate: 21 },
           jobs: [{ id: 'dom', name: "Domino's", color: '#0090ff', rate: 12.76, delivery: true, profile: 'dominos', vehicle: 'moped', vehicleOwner: 'own', perDelivery: 0.5, perMile: 0, farExtra: 0, costPerMile: 0, rateChanges: [], pay: { wage: null } }],
           templates: [],
           shifts: [
@@ -794,17 +822,39 @@ async function check(name, fn) {
       });
       await pt.reload();
       await pt.click('.tabbar [data-view=stats]');
-      // 100 moped miles × 24p = £24, minus 20 drops × 50p = £10, so £14 to claim, £2.80 back at 20%.
+      const saved = await pt.evaluate(() => window.workmate.state());
+      assert.equal(saved.settings.taxRegion, 'scotland', 'a Scottish rate becomes Scotland');
+      assert.ok(!('taxRate' in saved.settings));
+      assert.equal(saved.shifts.length, 3);
+      // 100 moped miles × 24p = £24, minus 20 drops × 50p = £10, so £14 to claim. Three shifts' pay is
+      // far under the Personal Allowance, so nothing comes back.
       const row = await pt.textContent('[data-action=mileage-tax].row');
-      assert.match(row, /About £2\.80 back/);
+      assert.match(row, /About £0 back from HMRC \(estimate\)/);
+      if (SHOTS) { await pt.waitForTimeout(900); await pt.screenshot({ path: path.join(SHOTS, '37-main.png') }); }
+      assert.match(row, /about £191\.40, which is under the £12,570/);
       assert.match(row, /100 business miles · 5\.0 miles a drop · 1 shift with no miles/);
       await pt.click('[data-action=mileage-tax].row');
       const sheet = await pt.textContent('#sheet-body');
       assert.match(sheet, /HMRC allows£24\.00/);
-      assert.match(sheet, /You can claim£14\.00/);
+      assert.match(sheet, /You can claim tax back on£14\.00/);
+      assert.match(sheet, /This is an estimate/);
+      assert.ok(await pt.isEnabled('[data-action=mileage-log]'), 'the log still downloads at £0');
+      if (SHOTS) { await pt.waitForTimeout(900); await pt.screenshot({ path: path.join(SHOTS, '37-mileage-zero.png') }); }
       assert.match(sheet, /store's postcode/);
-      await pt.selectOption('[data-change=tax-rate]', '40');
-      assert.match(await pt.textContent('#sheet-body h2'), /£5\.60/);
+      const title = () => pt.textContent('#sheet-body h2');
+      const box = async (key, v) => { await pt.fill(`[data-key=${key}]`, v); await pt.dispatchEvent(`[data-key=${key}]`, 'change'); };
+      await pt.selectOption('[data-change=tax-region]', 'uk');
+      await box('otherPay', '20000');
+      assert.match(await title(), /About £2\.80 back/);
+      await box('taxPaid', '1.50');
+      assert.match(await title(), /About £1\.50 back/);
+      assert.match(await pt.textContent('#tax-why'), /can't get back more income tax than you've paid/);
+      if (SHOTS) await pt.screenshot({ path: path.join(SHOTS, '37-mileage-tax.png') });
+      await pt.check('[data-change=tax-none]');
+      assert.match(await title(), /About £0 back/);
+      assert.match(await pt.textContent('#tax-why'), /don't pay income tax/);
+      await pt.uncheck('[data-change=tax-none]');
+      assert.match(await title(), /About £1\.50 back/, 'the boxes are remembered');
       const [dl] = await Promise.all([pt.waitForEvent('download'), pt.click('[data-action=mileage-log]')]);
       assert.equal(dl.suggestedFilename(), 'workmate-mileage-log-2026-27.csv');
       const csv = fs.readFileSync(await dl.path(), 'utf8').split('\n');
@@ -824,7 +874,7 @@ async function check(name, fn) {
       await ctxT.close();
     });
 
-    await check('Android app: shift notification, its buttons, backups and no Drive', async () => {
+    await check('Android app: shift notification, its buttons and share-menu backups', async () => {
       // A stand-in for the app's Android code (WorkMatePlugin.java), recording what the page asks of it.
       const ctxA = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
       await ctxA.addInitScript(() => {
@@ -854,7 +904,7 @@ async function check(name, fn) {
       const st = () => pa.evaluate(() => window.workmate.state());
       await pa.goto(BASE);
       await pa.waitForSelector('.welcome');
-      assert.equal(await pa.isVisible('[data-action=drive-restore]'), false, 'no Google sign-in inside the app yet');
+      assert.ok(await pa.isVisible('[data-action=drive-restore]'), 'can restore from Drive on a new phone');
       assert.equal(await pa.evaluate(() => navigator.serviceWorker.getRegistrations().then((r) => r.length)), 0, 'no offline cache needed in the app');
       await pa.click('.profile-btn[value=dominos]');
       await pa.fill('[name=rate]', '12.76');
@@ -897,7 +947,8 @@ async function check(name, fn) {
       // Backups go through Android's share menu.
       await pa.click('[data-action=close-sheet]');
       await pa.click('.tabbar [data-view=settings]');
-      assert.equal(await pa.isVisible('[data-action=drive-connect]'), false);
+      await pa.waitForSelector('[data-action=drive-connect]'); // offered, but off until turned on
+      assert.equal((await calls('driveToken')).length, 0, 'Google is not asked until they turn it on');
       assert.match(await pa.textContent('.safety'), /Protected storage/);
       await pa.click('[data-action=export-backup]');
       await pa.waitForFunction(() => window.__android.calls.some((c) => c.method === 'shareFile'));
@@ -923,6 +974,374 @@ async function check(name, fn) {
       await pa.click('.tabbar [data-view=home]');
       await pa.waitForSelector('.nudge[data-action=update-sheet]:has-text("WorkMate 1.0.3 is ready")');
       await ctxA.close();
+    });
+
+    // The Android app's own Google sign-in (WorkMatePlugin.java), with the same pretend Drive.
+    const android = async (time) => {
+      const c = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London' });
+      await fakeGoogle(c);
+      await c.route('https://raw.githubusercontent.com/**', (r) => r.abort());
+      await c.addInitScript(() => {
+        delete window.google; // the web sign-in must not be used in the app
+        // google: 'ask' (not allowed yet), 'ok' (allowed), 'offline', 'close' (person closes the window)
+        const a = (window.__a = { google: sessionStorage.getItem('g') || 'ask', token: 'tok', calls: [], forgot: [], queue: [], cb: {} });
+        window.setGoogle = (v) => { a.google = v; sessionStorage.setItem('g', v); };
+        window.Capacitor = {
+          isNativePlatform: () => true,
+          nativePromise: async (plugin, method, opts) => {
+            if (method === 'driveToken') {
+              a.calls.push(opts);
+              if (a.google === 'offline') throw Object.assign(new Error('x'), { code: 'offline' });
+              if (a.google === 'close') return opts.tap ? { cancelled: true } : { needsTap: true };
+              if (a.google === 'ask') { if (!opts.tap) return { needsTap: true }; window.setGoogle('ok'); }
+              return { token: a.token };
+            }
+            if (method === 'driveForget') { a.forgot.push(opts.token); a.token = 'tok'; return {}; }
+            if (method === 'takeQueued') { const notes = a.queue; a.queue = []; return { notes }; }
+            if (method === 'noticeState' || method === 'askNotice') return { granted: true };
+            return {};
+          },
+          nativeCallback: (plugin, method, opts, cb) => { a.cb[opts.eventName] = cb; return 'cb'; },
+        };
+      });
+      const page = await newPage(c);
+      await page.clock.install({ time: new Date(time) });
+      await page.goto(BASE);
+      return { c, page, st: () => page.evaluate(() => window.workmate.state()) };
+    };
+    const seedApp = async (page, shifts = 1, settings = {}) => {
+      const list = Array.from({ length: shifts }, (_, i) => ({ id: `s${i}`, jobId: 'j', date: `2026-12-${String(i + 1).padStart(2, '0')}`, start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 5, miles: 20 } }));
+      await page.evaluate((d) => localStorage.setItem('workmate.v1', JSON.stringify(d)), { version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, ...settings }, jobs: [{ id: 'j', name: 'Test job', color: '#0090ff', profile: 'dominos', delivery: true, rate: 12, perDelivery: 1.5, rateChanges: [], pay: { wage: null } }], templates: [], shifts: list, received: {}, live: null });
+      await page.reload();
+      await page.waitForSelector('.tabbar');
+    };
+    const body = (name) => JSON.parse(backups().find((f) => f.name === name).body);
+    drive.files = {};
+
+    await check('Android app: connect Drive, then every shift backs up without a share menu', async () => {
+      const { c, page, st } = await android('2026-12-28T10:00:00Z');
+      await seedApp(page, 1);
+      await page.click('.tabbar [data-view=settings]');
+      // Closing Google's window changes nothing.
+      await page.evaluate(() => window.setGoogle('close'));
+      await page.click('[data-action=drive-connect]');
+      await page.click('[data-action=drive-go]');
+      await page.clock.runFor(300);
+      assert.ok(!(await st()).settings.drive?.on);
+      await page.evaluate(() => window.setGoogle('ask'));
+      await page.click('[data-action=drive-go]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
+      const first = (await page.evaluate(() => window.__a.calls)).filter((x) => x.tap && x.choose);
+      assert.equal(first.length, 2, 'connecting lets them choose the Google account');
+      assert.deepEqual(backups().map((f) => f.name), ['workmate-backup-app-2026-12-28.json']);
+      assert.equal(backups()[0].description, '1 shift');
+
+      // Finish: backed up at once, before the last bits are filled in, and again after.
+      await page.clock.setFixedTime(new Date('2026-12-29T17:00:00Z'));
+      await page.click('.tabbar [data-view=home]');
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-29T21:00:00Z'));
+      await page.click('[data-action=clock-out]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-29') && !window.workmate.state().settings.drive.due);
+      assert.equal(body('workmate-backup-app-2026-12-29.json').shifts.length, 2);
+      await page.fill('#sheet [name=miles]', '31');
+      await page.click('#sheet form button[type=submit]');
+      await page.waitForSelector('.toast:has-text("Backed up to Google Drive")');
+      assert.ok(body('workmate-backup-app-2026-12-29.json').shifts.some((s) => s.delivery?.miles === 31), 'miles added at the end are in the backup');
+      assert.ok(!(await page.isVisible('.wrapped [data-action=export-backup]')), 'no share-menu backup asked for');
+
+      // Finish pressed on the notification.
+      await page.click('.wrapped [data-action=close-sheet]');
+      await page.clock.setFixedTime(new Date('2026-12-30T17:00:00Z'));
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-30T21:00:00Z'));
+      await page.evaluate(() => { window.__a.queue.push({ type: 'finish', at: new Date().toISOString(), shiftId: window.workmate.state().live.shiftId, id: 'n1' }); window.__a.cb.queued(); });
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-30'));
+      assert.equal(body('workmate-backup-app-2026-12-30.json').shifts.length, 3);
+
+      // Google's pass is not saved anywhere on the phone, nor in the backup.
+      const saved = await page.evaluate(() => JSON.stringify({ ...localStorage }));
+      assert.ok(!/"tok"|driveToken/.test(saved));
+      assert.ok(backups().every((f) => !f.body.includes('"tok"')));
+      await c.close();
+    });
+
+    await check('Android app: no signal keeps the backup due, says so, and sends it later', async () => {
+      drive.files = {};
+      const { c, page, st } = await android('2026-12-28T17:00:00Z');
+      await seedApp(page, 1, { drive: { on: true, lastAt: '2026-12-28T16:00:00.000Z', problem: null } });
+      await page.evaluate(() => window.setGoogle('offline'));
+      await page.click('[data-action=clock-in]');
+      await page.clock.setFixedTime(new Date('2026-12-28T21:00:00Z'));
+      await page.click('[data-action=clock-out]');
+      await page.click('#sheet form button[type=submit]');
+      await page.waitForSelector('.wrapped', { timeout: 5000 });
+      await page.waitForFunction(() => window.workmate.state().settings.drive.problem);
+      let dr = (await st()).settings.drive;
+      assert.ok(dr.due, 'still due');
+      assert.equal(backups().length, 0);
+      await page.click('.wrapped [data-action=close-sheet]');
+      await page.click('.tabbar [data-view=settings]');
+      assert.match(await page.textContent('.safety'), /didn't finish[\s\S]*Couldn't reach Google[\s\S]*Last one that worked: .*28 Dec/);
+      // Signal comes back, and Android is still holding a pass Google no longer takes.
+      await page.evaluate(() => { window.setGoogle('ok'); window.__a.token = 'old'; window.dispatchEvent(new Event('online')); });
+      await page.waitForFunction(() => !window.workmate.state().settings.drive.due);
+      dr = (await st()).settings.drive;
+      assert.equal(dr.problem, null);
+      assert.deepEqual(await page.evaluate(() => window.__a.forgot), ['old']);
+      assert.equal(body('workmate-backup-app-2026-12-28.json').shifts.length, 2);
+
+      // Google wants them to connect again: the Today screen asks for one tap.
+      await page.evaluate(() => window.setGoogle('ask'));
+      await page.clock.setFixedTime(new Date('2026-12-29T09:00:00Z'));
+      await page.reload();
+      await page.waitForSelector('.nudge[data-action=drive-backup]:has-text("connect again")');
+      await page.click('.nudge[data-action=drive-backup]');
+      await page.waitForFunction(() => window.workmate.state().settings.drive.lastAt.startsWith('2026-12-29'));
+      assert.equal(await page.isVisible('.nudge[data-action=drive-backup]'), false);
+      await c.close();
+    });
+
+    await check('Android app: restore on a new phone from the app or web copies, and never replace a fuller backup', async () => {
+      const folder = Object.values(drive.files).find((f) => f.folder).id;
+      const data = body('workmate-backup-app-2026-12-29.json');
+      drive.files.web = { id: 'web', name: 'workmate-backup-2026-12-27.json', modifiedTime: '2026-12-27T22:00:00Z', parents: [folder], body: JSON.stringify({ ...data, shifts: data.shifts.slice(0, 1) }) };
+      // Reinstalled, one new shift, connected without restoring first.
+      const a = await android('2026-12-29T12:00:00Z');
+      await seedApp(a.page, 1);
+      await a.page.click('.tabbar [data-view=settings]');
+      await a.page.click('[data-action=drive-connect]');
+      await a.page.click('[data-action=drive-go]');
+      await a.page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
+      const kept = backups().find((f) => /^workmate-backup-app-2026-12-29-kept-\d+\.json$/.test(f.name));
+      assert.equal(JSON.parse(kept.body).shifts.length, 2, 'the fuller copy is still there');
+      await a.c.close();
+
+      const b = await android('2026-12-29T13:00:00Z');
+      await b.page.click('.welcome [data-action=drive-restore]');
+      await b.page.waitForSelector('[data-action=drive-restore-file]');
+      assert.match(await b.page.textContent('#sheet-body'), /Android app[\s\S]*web version/);
+      await b.page.click(`[data-action=drive-restore-file][data-id="${kept.id}"]`);
+      await b.page.waitForFunction(() => window.workmate.state().shifts.length === 2);
+      const got = await b.st();
+      assert.deepEqual(got.shifts, data.shifts);
+      assert.deepEqual(got.jobs, data.jobs);
+      assert.equal(got.settings.drive.on, true);
+      await b.c.close();
+      const w = await android('2026-12-29T14:00:00Z');
+      await w.page.click('.welcome [data-action=drive-restore]');
+      await w.page.click('[data-action=drive-restore-file][data-id=web]');
+      await w.page.waitForFunction(() => window.workmate.state().shifts.length === 1);
+      await w.c.close();
+    });
+
+    await check('a backup from before automatic app backups still loads', async () => {
+      const { c, page, st } = await android('2026-12-28T10:00:00Z');
+      await seedApp(page, 3, { drive: { on: false, lastAt: '2026-12-20T10:00:00.000Z', problem: null } });
+      const s = await st();
+      assert.equal(s.shifts.length, 3);
+      assert.deepEqual(s.settings.drive, { on: false, lastAt: '2026-12-20T10:00:00.000Z', problem: null, due: null, needsTap: false });
+      await c.close();
+    });
+
+    // Holiday, and all-day shifts that used to count as 24 hours. Opens a backup from before both.
+    const hctx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', serviceWorkers: 'block' });
+    const hp = await newPage(hctx);
+    await hp.clock.install({ time: new Date('2026-08-20T10:00:00Z') });
+    const hs = () => hp.evaluate(() => window.workmate.state());
+    const hshot = (n) => SHOTS && hp.screenshot({ path: path.join(SHOTS, `${String(step).padStart(2, '0')}-${n}.png`) });
+    const oldBackup = {
+      app: 'WorkMate', version: 2, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1 },
+      jobs: [{ id: 'j', name: 'Test job', color: '#0090ff', profile: '', delivery: false, rate: 10, rateChanges: [], pay: { wage: { type: 'weekly', every: 4, anchor: '2026-08-03', lag: 1 } } }],
+      templates: [
+        { id: 'al', name: 'Annual leave', icon: 'palm', jobId: 'j', allDay: true, off: true, start: '09:00', end: '17:00', color: '#46a758' },
+        { id: 'tr', name: 'Training', icon: 'star', jobId: 'j', allDay: true, off: false, start: '09:00', end: '17:00', color: '#e5484d' },
+      ],
+      shifts: [
+        { id: 'a', jobId: 'j', templateId: 'al', date: '2026-07-06', start: '09:00', end: '17:00', allDay: true, off: true },
+        { id: 'b', jobId: 'j', templateId: 'tr', date: '2026-08-10', start: '09:00', end: '17:00', breakMins: 0, allDay: true },
+        { id: 'c', jobId: 'j', date: '2026-08-31', start: '09:00', end: '14:00', breakMins: 0 },
+      ],
+      received: {}, live: null,
+    };
+
+    await check('old backup: all-day shifts no longer count as 24 hours, and the app says which moved', async () => {
+      await hp.goto(BASE);
+      await hp.setInputFiles('#import-file', { name: 'old.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(oldBackup)) });
+      await hp.waitForFunction(() => window.workmate.state().shifts.length === 3);
+      const s = await hs();
+      assert.equal(s.shifts.find((x) => x.id === 'a').holiday, true, 'old annual leave counts as holiday');
+      assert.deepEqual(s.holidayPay, []);
+      await hp.click('.nudge[data-action=paid-hours]');
+      assert.match(await hp.textContent('#sheet-body'), /10 Aug 2026[\s\S]*was 24h, £240\.00/);
+      await hshot('paid-hours');
+      await hp.fill('[name=h_b]', '7.5');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('.nudge[data-action=paid-hours]', { state: 'detached' });
+      const b = (await hs()).shifts.find((x) => x.id === 'b');
+      assert.equal(b.paidHours, 7.5);
+      assert.ok(!('was24' in b));
+    });
+
+    await check('holiday: set up, book over the reset date, warnings never block', async () => {
+      await hp.click('.tabbar [data-view=calendar]');
+      await hp.click('#holiday-block [data-action=holiday-settings]');
+      await hp.fill('[name=endDay]', '30');
+      await hp.selectOption('[name=endMonth]', '9');
+      await hp.fill('[name=allowance]', '10.5');
+      await hp.fill('[name=maxRun]', '5');
+      await hp.click('[data-action=bl-add]');
+      await hp.fill('[name=bl_from]', '2026-09-28');
+      await hp.fill('[name=bl_note]', 'Stock take');
+      await hshot('holiday-settings');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#holiday-sum');
+      assert.match(await hp.textContent('#sheet-body'), /9\.5 days left[\s\S]*Taken1 day[\s\S]*42 days/);
+      await hp.click('[data-action=book-leave]');
+      await hp.fill('[name=from]', '2026-09-27');
+      await hp.fill('[name=to]', '2026-10-03');
+      assert.equal(await hp.inputValue('[name=amount]'), '7');
+      assert.match(await hp.textContent('#leave-check'), /7 days in one go\. The most is 5[\s\S]*isn't allowed on Mon,? 28 Sept? \(Stock take\)/);
+      await hshot('book-leave');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#holiday-sum');
+      assert.match(await hp.textContent('#sheet-body'), /5\.5 days left/); // 4 of the 7 are before the reset
+      await hshot('holiday');
+      assert.equal((await hs()).shifts.filter((x) => x.holiday).length, 8);
+      await hp.selectOption('[data-change=holiday-year]', '2027-09-30');
+      assert.match(await hp.textContent('#sheet-body'), /7\.5 days left[\s\S]*Carried over/);
+      await hp.fill('[name=carry]', '1.5');
+      await hp.click('[data-form=carry] button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("9 days left")');
+      await hp.click('[data-action=edit-leave]');
+      await hp.fill('#sheet input[type=number] >> nth=0', '0.5');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("9.5 days left")');
+      await hp.click('[data-action=close-sheet]');
+      await hp.click('.tabbar [data-view=home]');
+      await hp.waitForSelector('.nudge[data-action=holiday]:has-text("5.5 days of holiday left")');
+    });
+
+    await check('holiday pay: lands on a payday after the time off, apart from wages and stats', async () => {
+      await hp.click('.tabbar [data-view=stats]');
+      await hp.click('[data-action=stats-period][data-p=year]');
+      const facts = async () => (await hp.textContent('.facts')).replace(/£[\d.,]+holiday pay, not in the total/, '').trim();
+      const before = await facts();
+      await hp.click('.tabbar [data-view=pay]');
+      await hp.click('[data-action=holiday-pay]');
+      assert.equal(await hp.inputValue('[name=payday]'), '2026-08-31');
+      await hp.fill('[name=hours]', '14');
+      assert.match(await hp.textContent('[data-preview]'), /£140\.00/);
+      await hshot('holiday-pay');
+      await hp.click('#sheet form button[type=submit]');
+      const card = hp.locator('.pay-card', { hasText: 'Holiday pay' });
+      await card.waitFor();
+      assert.match(await card.textContent(), /£140\.00/);
+      assert.match(await hp.textContent('.page-head'), /£215\.00/); // 7.5 hours' wages plus the holiday pay
+      await hshot('pay-with-holiday');
+      await hp.click('.tabbar [data-view=stats]');
+      await hp.waitForSelector('.facts:has-text("holiday pay, not in the total")');
+      assert.equal(await facts(), before, 'hours, rate and wages are the same');
+      // Fixing the amount to match the payslip.
+      await hp.click('.tabbar [data-view=pay]');
+      await hp.click('.pay-card [data-action=holiday-pay]');
+      await hp.fill('[name=amount]', '131.25');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('.pay-card:has-text("£131.25")');
+      const s = await hs();
+      assert.equal(s.holidayPay.length, 1);
+      await hp.reload();
+      assert.deepEqual((await hs()).holidayPay, JSON.parse(JSON.stringify(s.holidayPay)));
+      await hctx.close();
+    });
+
+    await check('add shifts from a file: preview, clash, mark, undo, and the same file twice', async () => {
+      const ictx = await browser.newContext({ ...devices['Pixel 7'], locale: 'en-GB', timezoneId: 'Europe/London', acceptDownloads: true, serviceWorkers: 'block' });
+      const ip = await newPage(ictx);
+      await ip.clock.install({ time: new Date('2026-12-20T12:00:00Z') });
+      const is = () => ip.evaluate(() => window.workmate.state());
+      const ishot = async (n) => { if (SHOTS) { await ip.waitForTimeout(900); await ip.screenshot({ path: path.join(SHOTS, `import-${n}.png`) }); } };
+      await ip.goto(BASE);
+      // Saved by an older version, with a shift running now.
+      await ip.evaluate(() => {
+        localStorage.setItem('workmate.v1', JSON.stringify({
+          version: 3, settings: { currency: 'GBP', distanceUnit: 'mi', weekStart: 1, name: 'Sam' },
+          jobs: [{ id: 'dom', name: "Domino's", color: '#0090ff', rate: 12, delivery: true, profile: 'dominos', vehicle: 'moped', vehicleOwner: 'own', perDelivery: 0.5, rateChanges: [], pay: { wage: null } }],
+          templates: [{ id: 'cl', jobId: 'dom', name: 'Close', icon: 'lock', color: '#0090ff', start: '17:00', end: '23:00' }],
+          shifts: [
+            { id: 's1', jobId: 'dom', date: '2026-12-01', start: '17:00', end: '22:00', breakMins: 0, delivery: { count: 10, cashTips: 0, cardTips: 0 } },
+            { id: 'live', jobId: 'dom', date: '2026-12-20', start: '11:00', end: '16:00', breakMins: 0, actualStart: '2026-12-20T11:00:00.000Z' },
+          ],
+          live: { shiftId: 'live' },
+        }));
+        return new Promise((res) => { const r = indexedDB.deleteDatabase('workmate'); r.onsuccess = r.onerror = r.onblocked = res; });
+      });
+      await ip.reload();
+      await ip.waitForFunction(() => window.workmate);
+      const start = await is();
+      assert.deepEqual([start.shifts.length, start.lastImport], [2, null], 'older data loads with nothing to undo');
+      const pick = async (text, name = 'work rota.csv') => {
+        await ip.click('.tabbar [data-view=settings]');
+        await ip.click('[data-action=add-file]');
+        await ip.setInputFiles('#add-file', { name, mimeType: 'text/csv', buffer: Buffer.from(text) });
+        await ip.waitForSelector('[data-action=imp-go]');
+      };
+      await ip.click('.tabbar [data-view=settings]');
+      await ip.click('[data-action=add-file]');
+      await ishot('start');
+      const [dl] = await Promise.all([ip.waitForEvent('download'), ip.click('[data-action=csv-template]')]);
+      assert.match(fs.readFileSync(await dl.path(), 'utf8'), /^Date,Job,Shift type,Start,End,Break \(min\)/);
+      await ip.click('#sheet [data-action=close-sheet]');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+
+      const file = ['Date,Job,Shift type,Start,End,Break (min),Deliveries,Cash tips', '2026-12-01,Dominos,,17:00,22:00,,12,4.50', '02/12/2026,Dominos,Close,17:00,00:30,,8,', '2026-12-03,Dominos,Late,17:00,22:00,,,', '2026-12-20,Dominos,,11:00,16:00,,,', 'soon,Dominos,,17:00,22:00,,,'].join('\n');
+      await pick(file);
+      assert.ok(await ip.isDisabled('[data-action=imp-go]'), 'waits for an answer about "Late"');
+      await ip.selectOption('[data-change=imp-type]', 'none');
+      const table = await ip.textContent('#imp-counts');
+      assert.match(table, /New shifts2.*Already there0.*Clash with yours1.*Can't be added2/s);
+      assert.match(await ip.textContent('#imp-bad'), /Line 6.*Line 5.*shift you're on now/s);
+      await ishot('preview');
+      assert.equal((await is()).shifts.length, 2, 'nothing saved yet');
+      await ip.locator('.clash label', { hasText: 'Fill blanks' }).click();
+      if (SHOTS) await ip.locator('.clash').scrollIntoViewIfNeeded();
+      await ishot('clash');
+      assert.match(await ip.textContent('[data-action=imp-go]'), /Add 2 shifts and change 1/);
+      await ip.click('[data-action=imp-go]');
+      await until(ip, async () => window.workmate.state().shifts.length === 4);
+      let s = await is();
+      const s1 = s.shifts.find((x) => x.id === 's1');
+      assert.deepEqual([s1.delivery.count, s1.delivery.cashTips], [10, 4.5], 'only the blank was filled');
+      assert.deepEqual(s.shifts.find((x) => x.id === 'live'), start.shifts.find((x) => x.id === 'live'), 'the running shift is untouched');
+      assert.deepEqual(s.live, { shiftId: 'live' });
+      assert.equal(s.jobs.length, 1);
+
+      // Again: nothing new. Then undo from Settings, which survives a reload.
+      await ip.reload();
+      await ip.waitForFunction(() => window.workmate);
+      await pick(file);
+      await ip.selectOption('[data-change=imp-type]', 'none');
+      assert.match(await ip.textContent('#imp-counts'), /New shifts0.*Already there2/s);
+      assert.ok(await ip.isDisabled('[data-action=imp-go]'));
+      await ip.click('#sheet .btn[data-action=close-sheet]');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+      await ip.click('.tabbar [data-view=stats]');
+      await ip.click('[data-p=all]');
+      await ishot('list');
+      const added = s.shifts.find((x) => x.date === '2026-12-02');
+      await ip.click(`[data-action=edit-shift][data-id="${added.id}"]`);
+      assert.match(await ip.textContent('#shift-source'), /Added from work rota\.csv on 20 Dec 2026/);
+      await ip.click('#sheet .sheet-close');
+      await ip.waitForSelector('#sheet', { state: 'hidden' });
+      await ip.click('.tabbar [data-view=settings]');
+      await ip.click('[data-action=undo-import]');
+      await until(ip, async () => window.workmate.state().shifts.length === 2);
+      s = await is();
+      assert.deepEqual(s.shifts, start.shifts, 'back exactly as it was');
+      assert.equal(await ip.isVisible('[data-action=undo-import]'), false);
+      await ip.click('[data-action=safety-copies]');
+      await ip.waitForSelector('text=Before adding shifts from a file');
+      await ictx.close();
     });
 
     await check('light mode renders', async () => {

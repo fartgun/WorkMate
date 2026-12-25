@@ -1,6 +1,7 @@
 // Pay schedules: when each kind of pay lands, and which days of work it covers.
 import { addDays, dateKey, parseKey } from './util.js';
 import { shiftPay, shiftsBetween, isWorked } from './calc.js';
+import { holidayPayAmount } from './holiday.js';
 
 /*
 Schedule shape:
@@ -133,6 +134,19 @@ export function periodAmount(stream, period, shifts, now = new Date()) {
 
 export const streamKey = (stream, period) => `${stream.job.id}:${stream.key}:${period.payday}`;
 
-export const streamLabel = (stream) => stream.components.map((c) => (c === 'tips' ? stream.job.appTipLabel || COMPONENTS.tips.label : c === 'wage' && stream.job.gig ? 'App payout' : COMPONENTS[c].label)).join(' + ');
+/** Holiday pay landing in [fromKey, toKey], in the same shape as the other pay items. */
+export function holidayPayItems(entries, jobsById, fromKey, toKey) {
+  return (entries || [])
+    .filter((e) => jobsById[e.jobId] && e.date >= fromKey && e.date <= toKey)
+    .map((e) => ({
+      stream: { key: 'holiday', job: jobsById[e.jobId], components: [] },
+      period: { payday: e.date },
+      amt: { worked: holidayPayAmount(e, jobsById[e.jobId]), planned: 0, hours: 0, deliveries: 0, parts: {}, shifts: 0 },
+      key: `${e.jobId}:holiday:${e.id}`,
+      entry: e,
+    }));
+}
+
+export const streamLabel = (stream) => stream.key === 'holiday' ? 'Holiday pay' : stream.components.map((c) => (c === 'tips' ? stream.job.appTipLabel || COMPONENTS.tips.label : c === 'wage' && stream.job.gig ? 'App payout' : COMPONENTS[c].label)).join(' + ');
 
 export const defaultSchedule = (type = 'weekly') => ({ type, every: 1, anchor: '', day: 28, weekday: 5, weekendAdjust: true, monthPeriod: 'payday', lag: 1 });

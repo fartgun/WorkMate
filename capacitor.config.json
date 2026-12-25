@@ -2,6 +2,7 @@
   "appId": "uk.workmate.app",
   "appName": "WorkMate",
   "webDir": "www",
+  "loggingBehavior": "none",
   "android": {
     "allowMixedContent": false,
     "captureInput": false,
