@@ -1,10 +1,12 @@
 {
-  "versionCode": 5,
-  "versionName": "1.0.4",
+  "versionCode": 7,
+  "versionName": "1.1.0",
   "apk": "https://raw.githubusercontent.com/fartgun/WorkMate/main/app/WorkMate.apk",
   "notes": [
-    "Clearer rota icons, and letter icons for your own shift types",
-    "Check for updates in the app (You tab), and a reminder on Today when a new version is ready",
-    "+1 Drop button on the folded-up shift notification"
+    "Holiday: track your allowance, book time off and put holiday pay on the right payday",
+    "Mileage tax back is now an honest estimate: it never shows more than the tax you've paid",
+    "Add past shifts from a file without replacing the ones you have",
+    "All-day paid shifts no longer count as 24 hours",
+    "Google Drive backups are still being tested in the app, so keep saving backup files for now"
   ]
 }
