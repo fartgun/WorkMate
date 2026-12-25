@@ -1,7 +1,7 @@
 // Unit tests for the pay and time maths. Run: node --test tests/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles, fuelCostPerUnit } from '../js/calc.js';
+import { shiftTimes, shiftHours, shiftPay, ratesOn, summarize, isWorked, deliveryMiles, fuelCostPerUnit, carMiles } from '../js/calc.js';
 import { periodsBetween, payStreams, periodAmount } from '../js/pay.js';
 import { typeIcon, typeLetter } from '../js/icons.js';
 import { dateKey, parseKey, addDays, startOfWeek } from '../js/util.js';
@@ -427,6 +427,32 @@ test('shift type with no icon shows the first letter of its name', () => {
   assert.match(typeIcon({ icon: 'none', name: 'Stock take' }), /si-letter[^>]*>S</);
   assert.match(typeIcon({ icon: 'lock', name: 'Close' }), /<svg/);
   assert.equal(typeIcon(undefined), '');
+});
+
+test('car miles export: own car only, and nothing about drops or pay', () => {
+  const jobs = { car: { name: 'Pizza', delivery: true, perDelivery: 1.8 }, moped: { delivery: true, vehicle: 'moped' }, theirs: { delivery: true, vehicleOwner: 'work' }, office: {} };
+  const shift = (id, jobId, date, delivery, more) => ({ id, jobId, date, start: '17:00', end: '23:00', delivery, notes: 'private', ...more });
+  const { file, missing } = carMiles([
+    shift('b', 'car', '2026-12-02', { count: 4, miles: '20.5', cashTips: 3 }),
+    shift('a', 'car', '2026-12-01', { count: 9, odoStart: '1000', odoEnd: 1040 }),
+    shift('c', 'car', '2026-12-03', { count: 2 }),
+    shift('d', 'car', '2026-12-04', { odoStart: 1100, odoEnd: 1000, miles: 12 }),
+    shift('e', 'car', '2026-12-30', { miles: 5 }),
+    shift('f', 'car', '2026-12-05', { miles: 5 }, { off: true }),
+    shift('g', 'moped', '2026-12-05', { miles: 5 }),
+    shift('h', 'theirs', '2026-12-05', { miles: 5 }),
+    shift('i', 'office', '2026-12-05'),
+    shift('j', 'deleted-job', '2026-12-05', { miles: 5 }),
+  ], jobs, { now: d('2026-12-20') });
+  assert.equal(missing, 1);
+  assert.deepEqual(file, {
+    format: 'car-miles', version: 1, source: 'WorkMate', unit: 'mi',
+    trips: [
+      { id: 'a', date: '2026-12-01', purpose: 'Pizza', distance: 40, odometerStart: 1000, odometerEnd: 1040 },
+      { id: 'b', date: '2026-12-02', purpose: 'Pizza', distance: 20.5 },
+      { id: 'd', date: '2026-12-04', purpose: 'Pizza', distance: 12 },
+    ],
+  });
 });
 
 // ---------- Google Drive backups ----------

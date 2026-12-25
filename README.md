@@ -43,6 +43,7 @@ No account, no server, no subscription: all data stays on your device.
 - Earnings chart and a by-day-of-week table (which nights are worth it)
 - Mileage tax back: an estimate of the income tax a UK driver can claim back for using their own vehicle, with a mileage log to download. It works out taxable pay from the tax year's shifts plus a box for other jobs, shows £0 when pay is under the Personal Allowance, and never shows more than the tax paid. You can type in the tax paid from a payslip or P60, or say you don't pay income tax. The rates for each tax year, with GOV.UK links, are in `TAX_YEARS` in `js/tax.js`; add a new year once GOV.UK publishes it
 - CSV export
+- **Export car miles** (You tab): dates, miles and odometer readings from shifts in your own car, for a car app such as MotorMate. Drops, pay, tips and notes stay in WorkMate
 
 **Your data**
 - Stored in the browser on this device (localStorage)

@@ -1,5 +1,5 @@
 // Pure calculations: hours, pay and summaries. No DOM access here.
-import { atTime, addDays, parseKey, dateKey, num } from './util.js';
+import { atTime, addDays, parseKey, dateKey, num, round2 } from './util.js';
 
 const isSet = (v) => v !== undefined && v !== null && v !== '';
 
@@ -123,4 +123,29 @@ export function dayKeys(fromKey, toKey) {
   const out = [];
   for (let d = parseKey(fromKey); dateKey(d) <= toKey; d = addDays(d, 1)) out.push(dateKey(d));
   return out;
+}
+
+/**
+ * The driving done in your own car, for a car app such as MotorMate. Only what matters to the car goes in:
+ * no drops, pay, tips or notes. Ids stay the same, so sending it again updates instead of duplicating.
+ * `missing` counts worked shifts left out because no distance was typed in.
+ */
+export function carMiles(shifts, jobsById, { unit = 'mi', now = new Date() } = {}) {
+  const inOwnCar = (job) => !!job?.delivery && (job.vehicle || 'car') === 'car' && job.vehicleOwner !== 'work';
+  const worked = shifts.filter((s) => isWorked(s, now) && inOwnCar(jobsById[s.jobId]));
+  const trips = worked
+    .filter((s) => deliveryMiles(s.delivery) > 0)
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((s) => {
+      const from = num(s.delivery.odoStart, NaN);
+      const to = num(s.delivery.odoEnd, NaN);
+      return {
+        id: String(s.id),
+        date: s.date,
+        purpose: jobsById[s.jobId].name || 'Work',
+        distance: round2(deliveryMiles(s.delivery)),
+        ...(to >= from ? { odometerStart: from, odometerEnd: to } : {}),
+      };
+    });
+  return { file: { format: 'car-miles', version: 1, source: 'WorkMate', unit, trips }, missing: worked.length - trips.length };
 }

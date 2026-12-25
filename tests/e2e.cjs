@@ -348,6 +348,15 @@ async function check(name, fn) {
       await shot('you');
     });
 
+    await check('car miles export leaves drops and pay behind', async () => {
+      const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-action=export-car-miles]')]);
+      const text = require('fs').readFileSync(await dl.path(), 'utf8');
+      const trip = JSON.parse(text).trips.find((t) => t.odometerEnd === 52061);
+      assert.equal(trip.distance, 51);
+      assert.ok(!/tips|count|perDelivery|notes/i.test(text), text);
+      await shot('car-miles');
+    });
+
     await check('backup → erase → restore gives back identical data', async () => {
       const before = await state();
       const [dl] = await Promise.all([p.waitForEvent('download'), p.click('[data-action=export-backup]')]);
