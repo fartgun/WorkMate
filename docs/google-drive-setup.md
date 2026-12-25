@@ -83,6 +83,9 @@ A test version signed with the release key installs over the top and needs no ex
 
 - "Google doesn't recognise this version of WorkMate" (error 10): the package name or SHA-1 doesn't match, the
   client is in a different project, or Google hasn't caught up yet.
+- "Google sign-in didn't work" (error 8): Google's general "something went wrong" code. The message says whether it
+  stopped before or after picking an account, and what Google said. Check the Android client ID as for error 10, and
+  try again later if you've only just made it.
 - Google says access is blocked, or the app isn't available to you: add that Gmail address under
   **Audience → Test users**, or publish the app (below).
 

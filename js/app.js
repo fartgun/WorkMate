@@ -1272,6 +1272,7 @@ function driveConnectSheet() {
       <li>Lose your phone? Install WorkMate on the new one and tap <b>Restore from Google Drive</b>.</li>
       ${isNative ? '<li>No signal? WorkMate tries again when the app is open.</li>' : "<li>Now and then Google shows a quick sign-in window when you finish a shift. That's it checking it's still you.</li>"}
     </ul>
+    <div id="drive-error" role="alert"></div>
     <button class="btn primary block" data-action="drive-go">Connect Google Drive</button>
     <p class="fine">You can stop it any time in You → Your data. Your backups stay in your Drive until you delete them.</p>`);
 }
@@ -2384,11 +2385,17 @@ const actions = {
   'export-backup': () => backupNow(),
   'drive-connect': () => driveConnectSheet(),
   'drive-go': async () => {
+    const shown = document.getElementById('drive-error');
+    if (shown) shown.innerHTML = '';
     try {
       if (!window.google?.accounts?.oauth2) await loadGoogle(); // not preloaded yet: the window may be blocked, tap again
       await getToken({ tap: true, consent: true });
     } catch (e) {
-      if (!e.cancelled) toast(e.message);
+      if (e.cancelled) return;
+      // Stays on screen, so it can be read out or sent to someone who can help.
+      const box = document.getElementById('drive-error');
+      if (box) box.innerHTML = `<p class="callout warn">${icon('flame')} <span>${esc(e.message)}</span></p>`;
+      else toast(e.message);
       return;
     }
     update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null, needsTap: false }));

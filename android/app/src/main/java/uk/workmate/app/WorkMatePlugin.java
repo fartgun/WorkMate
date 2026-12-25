@@ -202,8 +202,12 @@ public class WorkMatePlugin extends Plugin {
     @PluginMethod
     public void driveToken(PluginCall call) {
         boolean tap = call.getBoolean("tap", false);
+        askForToken(call, tap, tap && call.getBoolean("choose", false));
+    }
+
+    private void askForToken(PluginCall call, boolean tap, boolean choose) {
         AuthorizationRequest.Builder request = AuthorizationRequest.builder().setRequestedScopes(Collections.singletonList(new Scope(DRIVE_SCOPE)));
-        if (tap && call.getBoolean("choose", false)) request.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT);
+        if (choose) request.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT);
         Identity.getAuthorizationClient(getActivity())
             .authorize(request.build())
             .addOnSuccessListener((result) -> {
@@ -222,7 +226,11 @@ public class WorkMatePlugin extends Plugin {
                     }
                 }
             })
-            .addOnFailureListener((e) -> googleFailed(call, e));
+            .addOnFailureListener((e) -> {
+                // Error 8 is a fault inside Google's part of the phone. Ask once more, the plainest way.
+                if (choose && codeOf(e) == CommonStatusCodes.INTERNAL_ERROR) askForToken(call, tap, false);
+                else googleFailed(call, e, "before you picked an account");
+            });
     }
 
     private void googleAnswered(ActivityResult res) {
@@ -237,7 +245,7 @@ public class WorkMatePlugin extends Plugin {
         try {
             giveToken(call, Identity.getAuthorizationClient(getActivity()).getAuthorizationResultFromIntent(res.getData()));
         } catch (ApiException e) {
-            googleFailed(call, e);
+            googleFailed(call, e, "after you picked an account");
         }
     }
 
@@ -257,12 +265,19 @@ public class WorkMatePlugin extends Plugin {
         call.resolve(r);
     }
 
-    private void googleFailed(PluginCall call, Exception e) {
-        int code = e instanceof ApiException ? ((ApiException) e).getStatusCode() : -1;
+    private static int codeOf(Exception e) {
+        return e instanceof ApiException ? ((ApiException) e).getStatusCode() : -1;
+    }
+
+    /** `when` and Google's own words are shown to the person: the number alone says too little to fix it. */
+    private void googleFailed(PluginCall call, Exception e, String when) {
+        int code = codeOf(e);
+        String said = e.getMessage() == null ? "" : e.getMessage().replaceFirst("^" + code + ": ?", "").trim();
+        String detail = " It stopped " + when + "." + (said.isEmpty() ? "" : " Google said: " + said);
         if (code == CommonStatusCodes.CANCELED) answer(call, "cancelled");
         else if (code == CommonStatusCodes.NETWORK_ERROR || code == CommonStatusCodes.TIMEOUT) call.reject("Couldn't reach Google. Check your signal and try again.", "offline");
-        else if (code == CommonStatusCodes.DEVELOPER_ERROR) call.reject("Google doesn't recognise this version of WorkMate, so it can't back up to Drive. Whoever makes WorkMate needs to add it (error 10).");
-        else call.reject("Google sign-in didn't work (error " + code + "). Try again later.");
+        else if (code == CommonStatusCodes.DEVELOPER_ERROR) call.reject("Google doesn't recognise this version of WorkMate, so it can't back up to Drive. Whoever makes WorkMate needs to add it (error 10)." + detail);
+        else call.reject("Google sign-in didn't work (error " + code + ")." + detail);
     }
 
     /** Makes Android forget a pass that Google no longer accepts, so the next one is new. */

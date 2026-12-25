@@ -983,6 +983,7 @@ async function check(name, fn) {
             if (method === 'driveToken') {
               a.calls.push(opts);
               if (a.google === 'offline') throw Object.assign(new Error('x'), { code: 'offline' });
+              if (a.google === 'broken') throw new Error("Google sign-in didn't work (error 8). It stopped before you picked an account. Google said: <b>test</b>");
               if (a.google === 'close') return opts.tap ? { cancelled: true } : { needsTap: true };
               if (a.google === 'ask') { if (!opts.tap) return { needsTap: true }; window.setGoogle('ok'); }
               return { token: a.token };
@@ -1019,11 +1020,18 @@ async function check(name, fn) {
       await page.click('[data-action=drive-go]');
       await page.clock.runFor(300);
       assert.ok(!(await st()).settings.drive?.on);
+      // An error stays on screen, with what Google said, and goes on the next try.
+      await page.evaluate(() => window.setGoogle('broken'));
+      await page.click('[data-action=drive-go]');
+      await page.waitForSelector('#drive-error .callout');
+      await page.clock.runFor(10000);
+      assert.match(await page.textContent('#drive-error'), /error 8.*Google said: <b>test<\/b>/);
+      assert.ok(!(await st()).settings.drive?.on);
       await page.evaluate(() => window.setGoogle('ask'));
       await page.click('[data-action=drive-go]');
       await page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
       const first = (await page.evaluate(() => window.__a.calls)).filter((x) => x.tap && x.choose);
-      assert.equal(first.length, 2, 'connecting lets them choose the Google account');
+      assert.equal(first.length, 3, 'connecting lets them choose the Google account');
       assert.deepEqual(backups().map((f) => f.name), ['workmate-backup-app-2026-12-28.json']);
       assert.equal(backups()[0].description, '1 shift');
 
