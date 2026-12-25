@@ -34,7 +34,8 @@ No account, no server, no subscription: all data stays on your device.
 - A week off can use all 7 days or only the days you'd normally work, and any booking can be changed by hand
 - Optional rules that warn but never block: most days in one go, most days within some months, dates when holiday isn't allowed
 - Each holiday year keeps its own record. Nothing carries over unless you put it in
-- Holiday pay goes on the payday it lands on, by amount or hours, separate from wages. It never changes hours worked or hourly rates
+- Say what a day off pays (an amount or hours) and booked days add their own holiday pay to the payday that covers them. A half day pays half. The amount or pay date can be changed for any booking, as work may pay it later
+- Holiday pay can also be typed in, by amount or hours, on any payday. It's separate from wages and never changes hours worked or hourly rates
 
 **Stats**
 - Week / month / year / all-time totals: wages, mileage pay, tips, hours, all-in hourly rate

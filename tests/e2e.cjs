@@ -992,6 +992,7 @@ async function check(name, fn) {
             if (method === 'driveToken') {
               a.calls.push(opts);
               if (a.google === 'offline') throw Object.assign(new Error('x'), { code: 'offline' });
+              if (a.google === 'broken') throw new Error("Google sign-in didn't work (error 8). It stopped before you picked an account. Google said: <b>test</b>");
               if (a.google === 'close') return opts.tap ? { cancelled: true } : { needsTap: true };
               if (a.google === 'ask') { if (!opts.tap) return { needsTap: true }; window.setGoogle('ok'); }
               return { token: a.token };
@@ -1028,11 +1029,18 @@ async function check(name, fn) {
       await page.click('[data-action=drive-go]');
       await page.clock.runFor(300);
       assert.ok(!(await st()).settings.drive?.on);
+      // An error stays on screen, with what Google said, and goes on the next try.
+      await page.evaluate(() => window.setGoogle('broken'));
+      await page.click('[data-action=drive-go]');
+      await page.waitForSelector('#drive-error .callout');
+      await page.clock.runFor(10000);
+      assert.match(await page.textContent('#drive-error'), /error 8.*Google said: <b>test<\/b>/);
+      assert.ok(!(await st()).settings.drive?.on);
       await page.evaluate(() => window.setGoogle('ask'));
       await page.click('[data-action=drive-go]');
       await page.waitForFunction(() => window.workmate.state().settings.drive?.lastAt);
       const first = (await page.evaluate(() => window.__a.calls)).filter((x) => x.tap && x.choose);
-      assert.equal(first.length, 2, 'connecting lets them choose the Google account');
+      assert.equal(first.length, 3, 'connecting lets them choose the Google account');
       assert.deepEqual(backups().map((f) => f.name), ['workmate-backup-app-2026-12-28.json']);
       assert.equal(backups()[0].description, '1 shift');
 
@@ -1252,6 +1260,41 @@ async function check(name, fn) {
       assert.equal(s.holidayPay.length, 1);
       await hp.reload();
       assert.deepEqual((await hs()).holidayPay, JSON.parse(JSON.stringify(s.holidayPay)));
+    });
+    await check('holiday pay: each day booked off adds its own, and the pay date can move', async () => {
+      const old = await hs();
+      assert.deepEqual(old.jobs[0].holiday.dayPay, [], 'nothing appears until a day is given a figure');
+      await hp.click('.tabbar [data-view=calendar]');
+      await hp.click('#holiday-block [data-action=holiday]');
+      await hp.click('#sheet .nudge[data-action=holiday-settings]');
+      await hp.fill('[name=dayAmount]', '40');
+      if (SHOTS) await hp.locator('[name=dayAmount]').scrollIntoViewIfNeeded();
+      await hshot('day-pay-setting');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#holiday-sum');
+      await hp.click('[data-action=book-leave]');
+      await hp.fill('[name=from]', '2026-08-24');
+      await hp.fill('[name=to]', '2026-08-25');
+      assert.match(await hp.textContent('#leave-pay'), /£80\.00 on Mon,? 31 Aug/);
+      await hshot('book-with-pay');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("for 2 days off")');
+      await hshot('holiday-with-pay');
+      await hp.click('[data-action=close-sheet]');
+      await hp.click('.tabbar [data-view=pay]');
+      const card = hp.locator('.pay-card', { hasText: 'for 2 days off' });
+      assert.match(await card.textContent(), /Holiday pay.*£80\.00/s);
+      await hshot('pay-by-day');
+      // Work pays it a month later.
+      await card.locator('[data-action=edit-leave]').click();
+      await hp.fill('[name=leavePayOn]', '2026-09-28');
+      await hp.click('#sheet form button[type=submit]');
+      await hp.waitForSelector('#sheet-body:has-text("due Mon")');
+      await hp.reload();
+      await hp.waitForFunction(() => window.workmate);
+      const s = await hs();
+      assert.deepEqual(s.shifts.filter((x) => ['2026-08-24', '2026-08-25'].includes(x.date)).map((x) => x.leavePayOn), ['2026-09-28', '2026-09-28']);
+      assert.equal(s.holidayPay.length, old.holidayPay.length, 'nothing extra is typed in');
       await hctx.close();
     });
 

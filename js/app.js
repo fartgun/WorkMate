@@ -3,8 +3,8 @@ import { addDrop, finishLive, applyQueued, newDelivery } from './actions.js';
 import { noticeSupported, noticeAllowed, noticeUnasked, askForNotice, refreshNotice, loadNoticeState } from './notify.js';
 import { isNative, onNative, nativeTakeQueued, nativeTakeLaunchWrap, nativeShareFile } from './native.js';
 import { shiftPay, shiftTimes, summarize, shiftsBetween, isWorked, dayKeys, deliveryMiles, ratesOn, fuelCostPerUnit, needsPaidHours, carMiles } from './calc.js';
-import { holidayYear, previousYear, allowanceFor, withAllowance, isLeave, leaveAmount, holidaySummary, leaveRuns, leaveWarnings, holidayPayAmount } from './holiday.js';
-import { periodsBetween, payStreams, periodAmount, holidayPayItems, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
+import { holidayYear, previousYear, allowanceFor, withAllowance, isLeave, leaveAmount, holidaySummary, leaveRuns, leaveWarnings, holidayPayAmount, leavePay, dayPayOn, withDayPay } from './holiday.js';
+import { periodsBetween, payStreams, periodAmount, holidayPayItems, leavePayEntries, streamKey, streamLabel, SCHEDULE_TYPES, defaultSchedule } from './pay.js';
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, driveBackupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
@@ -177,11 +177,13 @@ function payItems(fromKey, toKey) {
       }
     }
   }
-  items.push(...holidayPayItems(state.holidayPay, jobsById(), fromKey, toKey));
+  items.push(...holidayPayItems(allHolidayPay(), jobsById(), fromKey, toKey));
   return items.sort((a, b) => a.period.payday.localeCompare(b.period.payday));
 }
 
-const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length) || !!state.holidayPay?.length;
+// Typed in by hand, plus what the days off bring in.
+const allHolidayPay = () => [...(state.holidayPay || []), ...leavePayEntries(state.shifts, state.jobs)];
+const hasPaySetup = () => state.jobs.some((j) => payStreams(j).length) || !!allHolidayPay().length;
 
 // ---------- HOME ----------
 function greeting() {
@@ -550,6 +552,9 @@ function holidayBlock() {
   </section>`;
 }
 
+// Opens the days off that a worked-out holiday pay entry comes from.
+const leaveLink = (e) => `data-action="edit-leave" data-id="${e.jobId}" data-from="${e.from}" data-to="${e.to}" data-year="${jobById(e.jobId).holiday.yearEnd ? holidayYear(jobById(e.jobId).holiday.yearEnd, e.from).end : ''}"`;
+
 function holidaySheet(jobId, yearEndKey) {
   const job = jobById(jobId);
   if (!tracksHoliday(job)) return holidaySettings(jobId);
@@ -562,7 +567,7 @@ function holidaySheet(jobId, yearEndKey) {
   const prev = previousYear(h.yearEnd, year);
   const last = holidaySummary(state.shifts, job, today, prev);
   const runs = leaveRuns(state.shifts.filter((s) => s.date >= year.start && s.date <= year.end), job);
-  const paid = (state.holidayPay || []).filter((e) => e.jobId === job.id && e.date >= year.start && e.date <= year.end).sort((a, b) => a.date.localeCompare(b.date));
+  const paid = allHolidayPay().filter((e) => e.jobId === job.id && e.date >= year.start && e.date <= year.end).sort((a, b) => a.date.localeCompare(b.date));
   // Every year with something in it, plus next year for booking ahead.
   const ends = new Set([thisYear.end, year.end, holidayYear(h.yearEnd, dateKey(addDays(parseKey(thisYear.end), 1))).end]);
   for (const s of state.shifts) if (isLeave(s, job)) ends.add(holidayYear(h.yearEnd, s.date).end);
@@ -582,8 +587,9 @@ function holidaySheet(jobId, yearEndKey) {
     <button class="btn primary block" data-action="book-leave" data-id="${job.id}">Book time off</button>
     <button class="btn block" data-action="holiday-pay" data-job="${job.id}">Add holiday pay</button>
     <h3 class="form-sec">Time off</h3>
+    ${!h.dayPay?.length ? `<button class="nudge subtle" data-action="holiday-settings" data-id="${job.id}">${icon('coin')}<span class="grow"><b>Get holiday pay added for you</b><small>Say what a day off pays and it goes on the right payday</small></span>${icon('arrow')}</button>` : ''}
     ${runs.length ? runs.map((r) => `<button class="row" data-action="edit-leave" data-id="${job.id}" data-from="${r.from}" data-to="${r.to}" data-year="${year.end}"><span class="grow"><span class="title">${spanText(r.from, r.to)}</span><span class="sub">${amountText(r.amount, u)} off your allowance${r.to <= today ? ' · taken' : r.from > today ? ' · booked' : ' · now'}</span></span><span class="chev">›</span></button>`).join('') : '<p class="empty">Nothing in this holiday year.</p>'}
-    ${paid.length ? `<h3 class="form-sec">Holiday pay</h3>${paid.map((e) => `<button class="row" data-action="holiday-pay" data-id="${e.id}"><span class="grow"><span class="title">${money(holidayPayAmount(e, job))}</span><span class="sub">paid ${fmtDate(parseKey(e.date))}${e.note ? ` · ${esc(e.note)}` : ''}</span></span><span class="chev">›</span></button>`).join('')}` : ''}
+    ${paid.length ? `<h3 class="form-sec">Holiday pay</h3>${paid.map((e) => `<button class="row" ${e.auto ? leaveLink(e) : `data-action="holiday-pay" data-id="${e.id}"`}><span class="grow"><span class="title">${money(holidayPayAmount(e, job))}</span><span class="sub">${e.date > today ? 'due' : 'paid'} ${fmtDate(parseKey(e.date))}${e.auto ? ` · for ${plural(e.days, 'day')} off` : ''}${e.note ? ` · ${esc(e.note)}` : ''}</span></span><span class="chev">›</span></button>`).join('')}` : ''}
     ${sum.total !== null && year.end >= thisYear.end ? `<form data-form="carry" data-id="${job.id}" data-year="${year.end}">
       <h3 class="form-sec">Carried over</h3>
       <p class="fine">Nothing carries over by itself.${last.left > 0 ? ` You had ${amountText(last.left, u)} left in the year before.` : ''} If your work lets you bring some into this year, put it here.</p>
@@ -606,6 +612,7 @@ function holidaySettings(jobId) {
   const [m, d] = (h.yearEnd || '12-31').split('-').map(Number);
   const allowance = h.yearEnd ? allowanceFor(h, holidayYear(h.yearEnd, todayKey())) : null;
   const work = h.workDays || [1, 2, 3, 4, 5];
+  const dp = dayPayOn(h, '9999-12-31');
   const opt = (name, v, ph) => `<input name="${name}" type="number" inputmode="decimal" step="any" min="0" value="${v ?? ''}" placeholder="${ph}">`;
   openSheet(`<p class="eyebrow">Holiday settings</p><h2>${esc(job.name)}</h2>
     <form data-form="holiday" data-id="${job.id}">
@@ -622,6 +629,14 @@ function holidaySettings(jobId) {
       ${field('A week off uses', `<select name="count"><option value="all" ${h.count === 'working' ? '' : 'selected'}>All 7 days</option><option value="working" ${h.count === 'working' ? 'selected' : ''}>Only the days I'd normally work</option></select>`)}
       <div data-working-only>${field('Days you normally work', `<div class="seg">${weekdayNames(1, 'narrow').map((n, i) => `<label><input type="checkbox" name="workDay" value="${(i + 1) % 7}" ${work.includes((i + 1) % 7) ? 'checked' : ''}><span>${n}</span></label>`).join('')}</div>`)}</div>
       <p class="fine">Not sure? Ask at work. You can change this later and the days left are worked out again.</p>
+      <h3 class="form-sec">Holiday pay (optional)</h3>
+      <p class="fine">What you're paid for each day off. WorkMate adds it to your paydays when you book time off. Your payslip shows it, or ask at work: it's often an average of past weeks.</p>
+      <div class="two">
+        ${field('Amount for each day', moneyInput('dayAmount', dp?.amount))}
+        ${field('or hours for each day', opt('dayHours', dp?.hours, ''))}
+      </div>
+      ${field('For days off from', `<input name="dayFrom" type="date" value="${todayKey()}">`)}
+      <p class="fine">${dp ? 'Days off before this date keep the pay they had.' : 'Put an earlier date to include time off you have already had. Leave out any you typed holiday pay in for, or it counts twice.'}</p>
       <h3 class="form-sec">Rules at work (optional)</h3>
       <p class="fine">WorkMate warns you about these but never stops you booking.</p>
       <div class="two">
@@ -695,13 +710,19 @@ function refreshLeaveForm(form, datesChanged) {
   const list = withTotal(draft, form.amount.value);
   const all = [...state.shifts, ...list];
   const warn = leaveWarnings(list.map((s) => s.date), all, draft.job, todayKey());
+  const pays = leavePayEntries(list, [draft.job]);
   const clash = state.shifts.filter((s) => s.jobId === draft.job.id && !s.off && draft.days.includes(s.date) && !s.actualStart);
   const sum = holidaySummary(all, draft.job, todayKey(), holidayYear(draft.job.holiday.yearEnd, form.from.value));
   box.innerHTML = `${draft.auto.length < draft.days.length ? `<p class="fine">${plural(draft.days.length - draft.auto.length, 'day')} already booked off, so ${draft.days.length - draft.auto.length === 1 ? "it won't" : "they won't"} be added twice.</p>` : ''}
     ${warn.map((w) => `<p class="callout warn">${icon('flame')} <span>${esc(warningText(w, draft.job))}</span></p>`).join('')}
     ${clash.length ? `<p class="callout">${icon('pen')} <span>You have ${plural(clash.length, 'shift')} on your calendar in these dates, first on ${fmtDate(parseKey(clash.map((s) => s.date).sort()[0]))}. ${clash.length === 1 ? 'It stays' : 'They stay'} until you delete ${clash.length === 1 ? 'it' : 'them'}.</span></p>` : ''}
+    ${pays.length ? `<p class="fine" id="leave-pay">Holiday pay: ${pays.map((e) => `${money(e.amount)} on ${fmtDate(parseKey(e.date))}`).join(', then ')}. You can change the date or amount afterwards.</p>` : ''}
     ${sum.left === null ? '' : `<p class="fine">Leaves you with ${sum.left < 0 ? `${amountText(-sum.left, sum.unit)} over` : amountText(sum.left, sum.unit)} for the year ending ${shortDay(sum.end)}.</p>`}`;
 }
+
+// A value every day in the list has, or undefined; and whether the days differ.
+const mixed = (list, k) => list.some((s) => s[k] !== list[0][k]);
+const shared = (list, k) => (mixed(list, k) ? undefined : list[0]?.[k]);
 
 function editLeaveSheet(jobId, from, to, year) {
   const job = jobById(jobId);
@@ -710,6 +731,12 @@ function editLeaveSheet(jobId, from, to, year) {
     <form data-form="edit-leave" data-id="${job.id}" data-year="${year}">
       <p class="fine">How much each day takes off your allowance, in ${job.holiday.unit === 'hours' ? 'hours' : 'days'}. Clear a box to go back to the usual amount.</p>
       ${list.map((s) => field(fmtDate(parseKey(s.date), { weekday: 'long', day: 'numeric', month: 'long' }), `<input name="d_${s.id}" type="number" inputmode="decimal" step="any" min="0" value="${s.leave === undefined ? '' : round2(num(s.leave))}" placeholder="${round2(leaveAmount({ ...s, leave: undefined }, job))}">`)).join('')}
+      <h3 class="form-sec">Holiday pay</h3>
+      <div class="two">
+        ${field('For each day', moneyInput('leavePay', shared(list, 'leavePay'), mixed(list, 'leavePay') ? 'different days' : list.length ? round2(leavePay({ ...list[0], leavePay: undefined }, job)) || '0.00' : '0.00'))}
+        ${field('Paid on', `<input name="leavePayOn" type="date" value="${shared(list, 'leavePayOn') ?? ''}">`)}
+      </div>
+      <p class="fine">Leave these blank for the usual pay on the usual payday. Change the date if work pays it later. If you'd rather type holiday pay in yourself, put 0 here.</p>
       <button class="btn primary block" type="submit">Save</button>
       <button class="btn danger-ghost block" type="button" data-action="delete-leave" data-id="${job.id}" data-from="${from}" data-to="${to}" data-year="${year}">Remove this time off</button>
     </form>`);
@@ -735,6 +762,7 @@ function holidayPaySheet(entry, jobId) {
       ${field('Hourly rate for those hours', moneyInput('rate', entry?.rate, 'usual'))}
       <p class="preview" data-preview></p>
       ${field('Note', `<input name="note" value="${esc(entry?.note || '')}" placeholder="e.g. week off in August">`)}
+      ${dayPayOn(job.holiday, today) ? '<p class="fine">Days off already bring in their own holiday pay, so only add something extra here.</p>' : ''}
       <p class="fine">Use the amount on your payslip if you have it. Holiday pay is often an average of past weeks, so it may not match your usual rate. It's kept apart from wages and doesn't change your hours or hourly rate.</p>
       <button class="btn primary block" type="submit">Save</button>
       ${entry ? `<button class="btn danger-ghost block" type="button" data-action="delete-holiday-pay" data-id="${entry.id}">Delete</button>` : ''}
@@ -800,7 +828,7 @@ function viewPay() {
     return `<article class="pay-card" style="--c:${x.stream.job.color}">
       <div class="pc-head">
         <span class="datebox"><b>${parseKey(x.period.payday).getDate()}</b><small>${parseKey(x.period.payday).toLocaleDateString(undefined, { month: 'short' })}</small></span>
-        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}${x.entry ? `${x.entry.note ? esc(x.entry.note) : 'separate from wages'} · <button class="link" data-action="holiday-pay" data-id="${x.entry.id}">Edit</button>` : `work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}`}</small></span>
+        <span class="grow"><b>${esc(streamLabel(x.stream))}</b><small>${state.jobs.length > 1 ? `${esc(x.stream.job.name)} · ` : ''}${x.entry?.auto ? `for ${plural(x.entry.days, 'day')} off, ${spanText(x.entry.from, x.entry.to)} · <button class="link" ${leaveLink(x.entry)}>Edit</button>` : x.entry ? `${x.entry.note ? esc(x.entry.note) : 'separate from wages'} · <button class="link" data-action="holiday-pay" data-id="${x.entry.id}">Edit</button>` : `work ${fmtDate(parseKey(x.period.start), { day: 'numeric', month: 'short' })} – ${fmtDate(parseKey(x.period.end), { day: 'numeric', month: 'short' })}`}</small></span>
         <span class="amt">${money(x.amt.worked)}${!isPast && x.amt.planned ? `<small>+${moneyRound(x.amt.planned)} planned</small>` : x.entry ? '' : `<small>${fmtHours(x.amt.hours)}${x.amt.deliveries ? ` · ${x.amt.deliveries} drops` : ''}</small>`}</span>
       </div>
       ${isPast ? `<label class="got">Actually got <input type="number" inputmode="decimal" step="0.01" placeholder="${round2(x.amt.worked)}" value="${got ?? ''}" data-change="received" data-key="${x.key}">
@@ -810,7 +838,7 @@ function viewPay() {
 
   return `<header class="page-head"><p class="eyebrow">Next payday · ${next ? whenLabel(next.period.payday) : '—'}</p>
       <h1 class="hero-money">${countUp(nextTotal)}</h1>
-      <p class="muted">${next ? `${fmtDate(parseKey(next.period.payday), { weekday: 'long', day: 'numeric', month: 'long' })} · ${sameDay.map((x) => esc(streamLabel(x.stream))).join(' & ')}` : ''}${nextPlanned ? `<br>+ ${money(nextPlanned)} more if you work your planned shifts` : ''}</p>
+      <p class="muted">${next ? `${fmtDate(parseKey(next.period.payday), { weekday: 'long', day: 'numeric', month: 'long' })} · ${[...new Set(sameDay.map((x) => esc(streamLabel(x.stream))))].join(' & ')}` : ''}${nextPlanned ? `<br>+ ${money(nextPlanned)} more if you work your planned shifts` : ''}</p>
     </header>
     <section class="block"><div class="block-head"><h2>Coming in</h2></div>
       ${upcoming.slice(0, 8).map((x) => card(x, false)).join('') || '<p class="empty">Nothing coming up.</p>'}
@@ -877,7 +905,7 @@ function viewStats() {
   const worked = inRange.filter((s) => isWorked(s));
   const sum = summarize(worked, jobsMap);
   // Shown on its own: holiday pay isn't in the totals, so it can't change hours or hourly rates.
-  const holidayPaid = holidayPayItems(state.holidayPay, jobsMap, fromK, toK).filter((x) => ui.statsJob === 'all' || x.stream.job.id === ui.statsJob).reduce((a, x) => a + x.amt.worked, 0);
+  const holidayPaid = holidayPayItems(allHolidayPay(), jobsMap, fromK, toK).filter((x) => ui.statsJob === 'all' || x.stream.job.id === ui.statsJob).reduce((a, x) => a + x.amt.worked, 0);
   const hasDelivery = worked.some((s) => jobsMap[s.jobId]?.delivery);
   const appLabel = tipLabel(state.jobs.find((j) => j.delivery));
 
@@ -998,7 +1026,7 @@ function mileageTax(year) {
   const jm = jobsById();
   const details = state.settings.taxYears?.[year] || {};
   const relief = mileageRelief(state.shifts, jm, year);
-  const pay = taxablePay(state.shifts, state.holidayPay, jm, year);
+  const pay = taxablePay(state.shifts, allHolidayPay(), jm, year);
   return { ...relief, details, workPay: pay, est: estimateTaxBack({ claim: relief.claim, pay: pay.total, year, region: state.settings.taxRegion, details }) };
 }
 const allowanceOf = (year) => moneyRound(TAX_YEARS[year].allowance);
@@ -1273,6 +1301,7 @@ function driveConnectSheet() {
       <li>Lose your phone? Install WorkMate on the new one and tap <b>Restore from Google Drive</b>.</li>
       ${isNative ? '<li>No signal? WorkMate tries again when the app is open.</li>' : "<li>Now and then Google shows a quick sign-in window when you finish a shift. That's it checking it's still you.</li>"}
     </ul>
+    <div id="drive-error" role="alert"></div>
     <button class="btn primary block" data-action="drive-go">Connect Google Drive</button>
     <p class="fine">You can stop it any time in You → Your data. Your backups stay in your Drive until you delete them.</p>`);
 }
@@ -2016,12 +2045,19 @@ const forms = {
     const year = holidayYear(yearEnd, todayKey());
     const allowance = num(fd.get('allowance'));
     const first = !tracksHoliday(job);
+    // Holiday pay for each day off: only a changed figure starts a new one.
+    const dp = dayPayOn(old, '9999-12-31');
+    const dayAmount = opt('dayAmount');
+    const dayHours = dayAmount === undefined ? opt('dayHours') : undefined;
+    const samePay = dayAmount === dp?.amount && dayHours === dp?.hours;
+    const pay = dayAmount !== undefined ? { amount: dayAmount } : dayHours !== undefined ? { hours: dayHours } : { amount: 0 };
+    const dayPay = samePay || (!dp && dayAmount === undefined && dayHours === undefined) ? old.dayPay || [] : withDayPay(old.dayPay, pay, fd.get('dayFrom') || todayKey());
     update((st) => {
       // Last year's record stays as it was: only this year on follows the new settings.
       if (!first) st.shifts.forEach((s) => { if (isLeave(s, job) && s.date < year.start && s.leave === undefined) s.leave = leaveAmount(s, job); });
       job.holiday = {
         ...old, yearEnd, unit: fd.get('unit'), hoursPerDay: opt('hoursPerDay'), count: fd.get('count'), workDays: fd.getAll('workDay').map(Number),
-        maxRun: opt('maxRun'), maxInPeriod: opt('maxInPeriod'), periodMonths: opt('periodMonths'), warnDays: opt('warnDays'), blocked,
+        maxRun: opt('maxRun'), maxInPeriod: opt('maxInPeriod'), periodMonths: opt('periodMonths'), warnDays: opt('warnDays'), blocked, dayPay,
         allowances: allowanceFor(old, year) === allowance && old.yearEnd === yearEnd ? old.allowances : withAllowance(old.allowances, allowance, year),
       };
     });
@@ -2059,6 +2095,13 @@ const forms = {
       if (v === null) return;
       if (v === '') delete s.leave;
       else if (s.leave === undefined || num(v) !== round2(s.leave)) s.leave = num(v);
+      // Left as they are when the box wasn't touched, so days that differ aren't flattened.
+      for (const k of ['leavePay', 'leavePayOn']) {
+        const box = form.elements[k];
+        if (box.value === box.defaultValue) continue;
+        if (box.value === '') delete s[k];
+        else s[k] = k === 'leavePay' ? num(box.value) : box.value;
+      }
     }));
     holidaySheet(form.dataset.id, form.dataset.year);
     toast('Saved');
@@ -2171,7 +2214,7 @@ const actions = {
   holiday: (el) => holidaySheet(el.dataset.id),
   'holiday-settings': (el) => holidaySettings(el.dataset.id),
   'holiday-off': (el) => {
-    if (!confirm('Stop tracking holiday for this job? Your allowance and rules are removed. Time off already on your calendar stays.')) return;
+    if (!confirm('Stop tracking holiday for this job? Your allowance, rules and the holiday pay worked out from them are removed. Time off already on your calendar stays.')) return;
     update(() => delete jobById(el.dataset.id).holiday);
     closeSheet();
   },
@@ -2391,11 +2434,17 @@ const actions = {
   'export-backup': () => backupNow(),
   'drive-connect': () => driveConnectSheet(),
   'drive-go': async () => {
+    const shown = document.getElementById('drive-error');
+    if (shown) shown.innerHTML = '';
     try {
       if (!window.google?.accounts?.oauth2) await loadGoogle(); // not preloaded yet: the window may be blocked, tap again
       await getToken({ tap: true, consent: true });
     } catch (e) {
-      if (!e.cancelled) toast(e.message);
+      if (e.cancelled) return;
+      // Stays on screen, so it can be read out or sent to someone who can help.
+      const box = document.getElementById('drive-error');
+      if (box) box.innerHTML = `<p class="callout warn">${icon('flame')} <span>${esc(e.message)}</span></p>`;
+      else toast(e.message);
       return;
     }
     update((st) => (st.settings.drive = { ...st.settings.drive, on: true, problem: null, needsTap: false }));
