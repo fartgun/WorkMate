@@ -26,8 +26,8 @@ export function shiftsCsv(shifts) {
 
 // Mileage log for an HMRC tax relief claim: one line per shift, as HMRC asks for (date, reason,
 // start and end postcode, miles), with the approved amount and what work paid towards it.
-export function mileageLogCsv(year, jobsById, taxRate) {
-  const r = mileageRelief(state.shifts, jobsById, year, { taxRate });
+export function mileageLogCsv(year, jobsById) {
+  const r = mileageRelief(state.shifts, jobsById, year);
   const head = ['Date', 'Start', 'End', 'Vehicle', 'From postcode', 'To postcode', 'Reason', 'Drops', 'Odometer start', 'Odometer end', 'Business miles', 'HMRC approved amount', 'Mileage allowance paid by employer'];
   const rows = r.rows.map(({ shift: s, job, vehicle, miles, drops, approved, paid }) => {
     const { start, end } = shiftTimes(s);

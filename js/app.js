@@ -8,7 +8,7 @@ import { periodsBetween, payStreams, periodAmount, holidayPayItems, streamKey, s
 import { SHIFT_ICONS, iconSvg, typeIcon, typeLetter } from './icons.js';
 import { shiftsCsv, shiftsIcs, backupJson, backupName, driveBackupName, mileageLogCsv } from './exporters.js';
 import { checkForUpdate, updateReady, appVersion, installUpdate, APK_URL } from './update.js';
-import { mileageRelief, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
+import { mileageRelief, taxablePay, estimateTaxBack, TAX_YEARS, taxYearOf, taxYearLabel, YEARS_BACK, claimable } from './tax.js';
 import { driveAvailable, loadGoogle, getToken, forgetToken, listBackups, uploadBackup, downloadBackup, parseBackupName } from './drive.js';
 import {
   uid, esc, dateKey, parseKey, todayKey, addDays, addMonths, startOfWeek, atTime, hhmm,
@@ -992,40 +992,93 @@ function checkForUpdateQuietly() {
 // UK employees using their own vehicle can claim tax back on HMRC's approved rate per business mile,
 // minus what work pays towards mileage (see js/tax.js). Shown for UK settings only.
 const ukMiles = () => state.settings.currency === 'GBP' && (state.settings.distanceUnit || 'mi') === 'mi';
-const taxRate = () => num(state.settings.taxRate ?? 20);
+// Everything the mileage estimate needs for one tax year (from the shifts, plus what was typed in).
+function mileageTax(year) {
+  const jm = jobsById();
+  const details = state.settings.taxYears?.[year] || {};
+  const relief = mileageRelief(state.shifts, jm, year);
+  const pay = taxablePay(state.shifts, state.holidayPay, jm, year);
+  return { ...relief, details, workPay: pay, est: estimateTaxBack({ claim: relief.claim, pay: pay.total, year, region: state.settings.taxRegion, details }) };
+}
+const allowanceOf = (year) => moneyRound(TAX_YEARS[year].allowance);
+const taxBackTitle = ({ est }) =>
+  est.reason === 'norates' ? 'No estimate for this tax year' : est.reason === 'noclaim' ? 'Nothing to claim yet' : est.taxBack >= 0.005 ? `About ${money(est.taxBack)} back` : 'About £0 back';
+// Why it's £0 or held down, in one plain sentence.
+function taxBackReason({ est, claim }, year) {
+  const soFar = year === taxYearOf(todayKey()) ? ' so far' : '';
+  switch (est.reason) {
+    case 'norates': return "WorkMate doesn't have HMRC's rates for this tax year, so it can't work out an estimate.";
+    case 'notax': return "You've said you don't pay income tax, so there's no tax to get back.";
+    case 'nonepaid': return "You've entered £0 income tax paid, so there's no tax to get back.";
+    case 'under': return `Your taxable pay${soFar} is about ${money(est.pay)}, which is under the ${allowanceOf(year)} you can earn before paying income tax, so there's no tax to get back.`;
+    case 'capped': return `You can't get back more income tax than you've paid, which is about ${money(est.tax)}${soFar}.`;
+    default: return '';
+  }
+}
 
 function mileageTaxBlock(dayKey) {
   if (!ukMiles() || !state.jobs.some(claimable)) return '';
   const year = taxYearOf(dayKey);
-  const r = mileageRelief(state.shifts, jobsById(), year, { taxRate: taxRate() });
+  const r = mileageTax(year);
   if (!r.rows.length && !r.noMiles) return '';
   return `<section class="block"><div class="block-head"><h2>Mileage tax back</h2><button class="link" data-action="mileage-tax" data-year="${year}">Details</button></div>
-    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.taxBack >= 0.005 ? `About ${money(r.taxBack)} back from HMRC` : 'Nothing to claim yet'}</span><span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
+    <button class="row" data-action="mileage-tax" data-year="${year}"><span class="grow"><span class="title">${r.est.taxBack >= 0.005 ? `About ${money(r.est.taxBack)} back from HMRC (estimate)` : r.est.reason === 'noclaim' || r.est.reason === 'norates' ? taxBackTitle(r) : 'About £0 back from HMRC (estimate)'}</span>${r.est.taxBack < 0.005 && r.est.reason !== 'noclaim' ? `<span class="sub wrap">${taxBackReason(r, year)}</span>` : ''}<span class="sub">Tax year ${taxYearLabel(year)} · ${round2(r.miles)} business miles${r.milesPerDrop ? ` · ${r.milesPerDrop.toFixed(1)} miles a drop` : ''}${r.noMiles ? ` · ${plural(r.noMiles, 'shift')} with no miles` : ''}</span></span><span class="chev">›</span></button>
   </section>`;
+}
+
+// The parts of the sheet that change as the driver fills in the boxes, so typing isn't interrupted.
+function mileageTaxResult(r, year) {
+  const { est, details } = r;
+  const why = taxBackReason(r, year);
+  return {
+    head: `<h2>${taxBackTitle(r)}</h2>
+    <p class="fine">This is an estimate, not a promise from HMRC.</p>
+    ${why ? `<p class="callout" id="tax-why">${icon('coin')} <span>${why}</span></p>` : ''}`,
+    table: `<table class="tbl"><tbody>
+      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
+      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
+      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
+      <tr class="best"><td>You can claim tax back on</td><td>${money(r.claim)}</td></tr>
+      ${details.noTax ? '' : `<tr><td>Taxable pay in WorkMate${year === taxYearOf(todayKey()) ? ' so far' : ''}</td><td>${money(r.workPay.total)}</td></tr>
+      ${num(details.otherPay) ? `<tr><td>Pay from other jobs</td><td>${money(num(details.otherPay))}</td></tr>` : ''}
+      <tr><td>${est.fromPayslip ? 'Income tax paid (you entered)' : 'Income tax on that (estimate)'}</td><td>${money(est.tax)}</td></tr>`}
+      <tr><td>Estimated tax back</td><td><b>${money(est.taxBack)}</b></td></tr>
+    </tbody></table>`,
+  };
+}
+
+function refreshMileageTax(year) {
+  const parts = mileageTaxResult(mileageTax(year), year);
+  document.getElementById('tax-head').innerHTML = parts.head;
+  document.getElementById('tax-table').innerHTML = parts.table;
 }
 
 function mileageTaxSheet(year) {
   ui.taxYear = year;
-  const jm = jobsById();
-  const r = mileageRelief(state.shifts, jm, year, { taxRate: taxRate() });
+  const r = mileageTax(year);
+  const { details } = r;
+  const rates = TAX_YEARS[year];
+  const parts = mileageTaxResult(r, year);
+  const p = (n) => `${Math.round(n * 100)}p`;
   const thisYear = taxYearOf(todayKey());
   const years = [];
   for (let y = thisYear; y >= thisYear - YEARS_BACK; y--) years.push(y);
   const noPostcode = state.jobs.filter((j) => claimable(j) && !j.storePostcode);
-  const rates = [[20, '20% (basic rate)'], [40, '40% (higher rate)'], [19, '19% (Scotland, starter)'], [21, '21% (Scotland, intermediate)'], [42, '42% (Scotland, higher)']];
-  openSheet(`<p class="eyebrow">Mileage tax back</p><h2>${r.taxBack >= 0.005 ? `About ${money(r.taxBack)}` : 'Nothing to claim yet'}</h2>
+  openSheet(`<p class="eyebrow">Mileage tax back</p><div id="tax-head">${parts.head}</div>
     <div class="two">
       ${field('Tax year', `<select data-change="mileage-year">${years.map((y) => `<option value="${y}" ${y === year ? 'selected' : ''}>${taxYearLabel(y)}${y === thisYear ? ' (this one)' : ''}</option>`).join('')}</select>`)}
-      ${field('Your tax rate', `<select data-change="tax-rate">${rates.map(([v, l]) => `<option value="${v}" ${taxRate() === v ? 'selected' : ''}>${l}</option>`).join('')}</select>`)}
+      ${field('Where you live', `<select data-change="tax-region"><option value="uk">Rest of the UK</option><option value="scotland" ${state.settings.taxRegion === 'scotland' ? 'selected' : ''}>Scotland</option></select>`)}
     </div>
-    <table class="tbl"><tbody>
-      <tr><td>Business miles</td><td>${round2(r.miles)}</td></tr>
-      <tr><td>HMRC allows</td><td>${money(r.approved)}</td></tr>
-      <tr><td>Work paid towards mileage</td><td>− ${money(r.paid)}</td></tr>
-      <tr class="best"><td>You can claim</td><td>${money(r.claim)}</td></tr>
-      <tr><td>Tax back at ${taxRate()}%</td><td><b>${money(r.taxBack)}</b></td></tr>
-    </tbody></table>
-    <p class="fine">HMRC's rate per business mile: cars ${year >= 2026 ? '55p' : '45p'} for the first 10,000 miles then 25p, mopeds and motorcycles 24p, bicycles 20p. Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
+    <div id="tax-table">${parts.table}</div>
+    <h3 class="form-sec">Make the estimate better</h3>
+    <label class="toggle"><input type="checkbox" data-change="tax-none" ${details.noTax ? 'checked' : ''}> I don't pay income tax</label>
+    ${details.noTax ? '' : `<div class="two">
+      ${field('Pay from other jobs', `<input type="number" inputmode="decimal" min="0" step="0.01" data-change="tax-detail" data-key="otherPay" value="${esc(details.otherPay ?? '')}" placeholder="0.00">`)}
+      ${field('Income tax paid this year', `<input type="number" inputmode="decimal" min="0" step="0.01" data-change="tax-detail" data-key="taxPaid" value="${esc(details.taxPaid ?? '')}" placeholder="Optional">`)}
+    </div>
+    <p class="fine">Both are for ${taxYearLabel(year)}. Pay from other jobs means pay before tax from jobs that aren't in WorkMate. Income tax paid covers all your jobs: it's on your payslip ("tax paid to date") or P60, and is used instead of the estimate. Don't include National Insurance.</p>`}
+    <p class="fine">Taxable pay counts wages, app tips and holiday pay by the day worked or paid. It leaves out mileage pay up to HMRC's approved amount, and cash and other tips.${rates ? ` The tax-free allowance for ${taxYearLabel(year)} is ${allowanceOf(year)} (<a href="${rates.taxUrl}" target="_blank" rel="noopener">GOV.UK</a>).` : ''}</p>
+    <p class="fine">${rates ? `HMRC's rate per business mile: cars ${p(rates.mileage.car)} for the first 10,000 miles then ${p(rates.mileage.carOver)}, mopeds and motorcycles ${p(rates.mileage.moped)}, bicycles ${p(rates.mileage.bike)} (<a href="${rates.mileageUrl}" target="_blank" rel="noopener">GOV.UK</a>). ` : ''}Your per-drop mileage pay counts against it. Only your own vehicle counts.${r.workVehicleMiles ? ` ${round2(r.workVehicleMiles)} miles on a vehicle from work don't count.` : ''}</p>
     ${r.noMiles ? `<p class="callout">${icon('arrow')} <span>${plural(r.noMiles, 'shift')} this tax year ${r.noMiles === 1 ? 'has' : 'have'} no miles, so ${r.noMiles === 1 ? "it isn't" : "they aren't"} counted. Open ${r.noMiles === 1 ? 'it' : 'each one'} from your shifts list and add the miles.</span></p>` : ''}
     ${noPostcode.length ? `<p class="callout">${icon('arrow')} <span>HMRC asks for the start and end postcode of each journey. Add your store's postcode to ${noPostcode.map((j) => `<button class="link" data-action="edit-job" data-id="${j.id}">${esc(j.name)}</button>`).join(', ')}.</span></p>` : ''}
     <button class="btn primary block" data-action="mileage-log" data-year="${year}" ${r.rows.length ? '' : 'disabled'}>Mileage log for HMRC (CSV)</button>
@@ -1036,7 +1089,7 @@ function mileageTaxSheet(year) {
       <li>If you fill in a Self Assessment tax return, claim on that instead.</li>
       <li>You can claim for this tax year and the 4 before it.</li>
     </ol>
-    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is a guide, not tax advice: check your payslip for the mileage you were paid.</p>`);
+    <p class="fine">Commuting from home to the store doesn't count, so start the odometer at the store. This is an estimate, not tax advice: check your payslip for the mileage you were paid.</p>`);
 }
 
 // ---------- SETTINGS ----------
@@ -2200,7 +2253,7 @@ const actions = {
   'mileage-tax': (el) => mileageTaxSheet(num(el.dataset.year)),
   'mileage-log': (el) => {
     const y = num(el.dataset.year);
-    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById(), taxRate()), 'text/csv');
+    download(`workmate-mileage-log-${taxYearLabel(y).replace('/', '-')}.csv`, mileageLogCsv(y, jobsById()), 'text/csv');
   },
   'stats-period': (el) => { ui.statsPeriod = el.dataset.p; ui.statsOffset = 0; render(true); },
   'stats-move': (el) => { ui.statsOffset += num(el.dataset.n); render(true); },
@@ -2355,10 +2408,26 @@ document.addEventListener('change', (e) => {
     case 'mileage-year':
       mileageTaxSheet(num(el.value));
       break;
-    case 'tax-rate':
-      update((st) => (st.settings.taxRate = num(el.value)));
+    case 'tax-region':
+      update((st) => (st.settings.taxRegion = el.value));
       mileageTaxSheet(ui.taxYear);
       break;
+    case 'tax-none':
+    case 'tax-detail': {
+      const [k, v] = el.dataset.change === 'tax-none' ? ['noTax', el.checked] : [el.dataset.key, el.value === '' ? '' : Math.max(0, num(el.value))];
+      update((st) => {
+        const y = { ...(st.settings.taxYears?.[ui.taxYear] || {}), [k]: v };
+        if (v === '' || v === false) delete y[k];
+        st.settings.taxYears = { ...st.settings.taxYears, [ui.taxYear]: y };
+      });
+      if (el.dataset.change === 'tax-detail') refreshMileageTax(ui.taxYear);
+      else {
+        const top = $sheet.querySelector('.sheet').scrollTop;
+        mileageTaxSheet(ui.taxYear);
+        $sheet.querySelector('.sheet').scrollTop = top;
+      }
+      break;
+    }
     case 'setting': {
       const k = el.dataset.key;
       const v = k === 'weekStart' ? Number(el.value) : k === 'weeklyGoal' ? (el.value === '' ? undefined : num(el.value)) : el.value;

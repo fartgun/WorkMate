@@ -11,7 +11,7 @@
 
 const KEY = 'workmate.v1';
 const listeners = new Set();
-const SCHEMA = 3;
+const SCHEMA = 4;
 let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
@@ -192,6 +192,16 @@ function migrateDrive(settings) {
   return { ...settings, drive: { ...v, due: typeof v.due === 'string' ? v.due : null, needsTap: v.needsTap === true } };
 }
 
+// The mileage estimate used to ask for a tax rate. It now works the rate out from pay, and only needs to
+// know whether Scottish rates apply. `taxYears` holds what the driver typed in for each tax year.
+function migrateTax(settings) {
+  const { taxRate, ...rest } = settings;
+  const ok = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  const years = Object.entries(ok(rest.taxYears) ? rest.taxYears : {}).filter(([y, v]) => /^\d{4}$/.test(y) && ok(v));
+  const region = ['uk', 'scotland'].includes(rest.taxRegion) ? rest.taxRegion : [19, 21, 42].includes(Number(taxRate)) ? 'scotland' : 'uk';
+  return { ...rest, taxRegion: region, taxYears: Object.fromEntries(years) };
+}
+
 export function migrate(data) {
   const d = defaults();
   const templates = Array.isArray(data?.templates) ? data.templates.map(migrateTemplate).map(migrateHolidayType) : [];
@@ -199,7 +209,7 @@ export function migrate(data) {
     ...d,
     ...data,
     version: SCHEMA,
-    settings: migrateDrive({ ...d.settings, ...(data?.settings || {}) }),
+    settings: migrateTax(migrateDrive({ ...d.settings, ...(data?.settings || {}) })),
     jobs: Array.isArray(data?.jobs) ? data.jobs.map(migrateJob) : [],
     templates,
     shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)).map((s) => migrateShift(s, templates, data.version)) : [],
