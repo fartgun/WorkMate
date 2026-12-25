@@ -46,6 +46,7 @@ No account, no server, no subscription: all data stays on your device.
 **Your data**
 - Stored in the browser on this device (localStorage)
 - Automatic backups to your own Google Drive, or export/restore a JSON backup from Settings
+- Add shifts from a WorkMate backup or a CSV without replacing anything (see [Adding shifts from a file](#adding-shifts-from-a-file))
 
 ## Install on your phone
 
@@ -53,6 +54,43 @@ No account, no server, no subscription: all data stays on your device.
 2. **iPhone (Safari):** Share → *Add to Home Screen*.
    **Android (Chrome):** menu ⋮ → *Install app* / *Add to Home screen*.
 3. It then opens full-screen like a normal app and works offline.
+
+## Adding shifts from a file
+
+**You → Your data → Add shifts from a file** adds shifts to what's already there. (**Restore** is different: it replaces everything.) A preview shows how many shifts are new, already there, clashing or can't be added, and nothing is saved until you tap Add. A safety copy is made first, and **Undo** in the same place takes the last file back out, keeping any shift you've changed since.
+
+It takes a WorkMate backup (`.json`) or a CSV. The app has a blank CSV template to download. The first line must be the column names, in any order:
+
+| Column | Needed | What goes in it |
+| --- | --- | --- |
+| `Date` | yes | The day the shift started: `2026-07-04` or `04/07/2026` (day first) |
+| `Job` | | The job's name in WorkMate. Capitals, spaces and apostrophes don't matter. The app asks if there's no match |
+| `Shift type` | | The shift type's name, or blank |
+| `Start` | yes | `17:00` or `5:00 pm` |
+| `End` | yes, or `Hours` | An end before the start means it finished the next day |
+| `Break (min)` | | Unpaid break in minutes |
+| `Hours` | | Paid hours. Only used when `End` is blank, or for an all-day shift type |
+| `Rate` | | Only if this shift paid a different hourly rate. Normally blank: the job's rate on that date is used |
+| `Deliveries` | | Number of drops |
+| `Far drops` | | How many of those were far drops |
+| `Distance` | | Miles or kilometres, whichever the app is set to |
+| `Cash tips` | | |
+| `Card tips` | | Tips paid through the app |
+| `Other tips` | | |
+| `Notes` | | |
+
+```csv
+Date,Job,Shift type,Start,End,Break (min),Deliveries,Distance,Cash tips
+2026-07-04,Domino's,Close,17:00,00:30,30,14,42,6.50
+```
+
+The names match WorkMate's own CSV export, so an export can be read back in. Its other columns (Wage, Total earned and so on) are worked out, so they're ignored. A backup keeps more detail than a CSV, such as far drops and odometer readings, so use one when you can.
+
+- **Already there:** same ID, or same job, date and start time within 15 minutes, with nothing different.
+- **Clash:** one of those with different details, or a shift for the same job that overlaps yours. Both versions are shown and yours is kept unless you pick **Use theirs** or **Fill blanks**. A blank in the file never wipes yours.
+- A shift that's running is never touched.
+
+The matching is in `js/importer.js`.
 
 ## Hosting with GitHub Pages (free)
 

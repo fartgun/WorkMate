@@ -11,7 +11,7 @@
 
 const KEY = 'workmate.v1';
 const listeners = new Set();
-const SCHEMA = 4;
+const SCHEMA = 5;
 let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
@@ -32,6 +32,7 @@ export function defaults() {
     received: {},
     holidayPay: [], // see js/holiday.js
     live: null, // { shiftId }
+    lastImport: null, // what the last "Add shifts from a file" did, so it can be undone (see importer.js)
   };
 }
 
@@ -202,6 +203,10 @@ function migrateTax(settings) {
   return { ...rest, taxRegion: region, taxYears: Object.fromEntries(years) };
 }
 
+// Undo for the last import only works if its note is whole; without one there's just nothing to undo.
+const obj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
+const migrateImport = (v) => (obj(v) && obj(v.added) && obj(v.jobs) && obj(v.templates) && Array.isArray(v.changed) && v.changed.every((c) => obj(c?.before) && c.before.id) ? v : null);
+
 export function migrate(data) {
   const d = defaults();
   const templates = Array.isArray(data?.templates) ? data.templates.map(migrateTemplate).map(migrateHolidayType) : [];
@@ -214,6 +219,7 @@ export function migrate(data) {
     templates,
     shifts: Array.isArray(data?.shifts) ? data.shifts.filter((s) => s && s.id && /^\d{4}-\d{2}-\d{2}$/.test(s.date)).map((s) => migrateShift(s, templates, data.version)) : [],
     holidayPay: Array.isArray(data?.holidayPay) ? data.holidayPay.filter((e) => e && e.id && /^\d{4}-\d{2}-\d{2}$/.test(e.date)) : [],
+    lastImport: migrateImport(data?.lastImport),
     received: data?.received && typeof data.received === 'object' ? data.received : {},
   };
   // A live marker pointing at a shift that no longer exists would break the Today screen.
