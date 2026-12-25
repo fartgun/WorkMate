@@ -755,3 +755,45 @@ test('import: the blank template has every column and no shifts', () => {
   assert.equal(csvTemplate().trim(), CSV_COLUMNS.join(','));
   assert.deepEqual(readCsv(csvTemplate()).items, []);
 });
+
+// ---------- holiday pay for each day off ----------
+const { leavePayEntries } = await import('../js/pay.js');
+const payJob = (h = {}, extra = {}) => ({ ...hol({ dayPay: [{ from: '2026-01-01', amount: 50 }], ...h }), pay: { wage: { type: 'weekly', every: 4, anchor: '2026-08-03', lag: 1 } }, ...extra });
+
+test('holiday pay: every day off is paid, on the payday that covers it', () => {
+  const shifts = dayList('2026-07-30', 7).map((d) => off(d)); // paid Mon 3 Aug (to 2 Aug) and Mon 31 Aug
+  const e = leavePayEntries(shifts, [payJob()]);
+  assert.deepEqual(e.map((x) => [x.date, x.amount, x.days, x.from, x.to]), [['2026-08-03', 200, 4, '2026-07-30', '2026-08-02'], ['2026-08-31', 150, 3, '2026-08-03', '2026-08-05']]);
+  const items = holidayPayItems(e, { j: payJob() }, '2026-08-01', '2026-08-31');
+  assert.equal(items.reduce((a, x) => a + x.amt.worked, 0), 350);
+});
+
+test('holiday pay: the pay date or amount can be different for a booking', () => {
+  const shifts = [off('2026-08-10', { leavePayOn: '2026-10-26' }), off('2026-08-11', { leavePay: 61.5 }), off('2026-08-12', { leavePay: 0 })];
+  assert.deepEqual(leavePayEntries(shifts, [payJob()]).map((x) => [x.date, x.amount]), [['2026-10-26', 50], ['2026-08-31', 61.5]]);
+});
+
+test('holiday pay: by the hour at the rate on the day, half days, and days that use no allowance', () => {
+  const j = payJob({ dayPay: [{ from: '2026-01-01', hours: 8 }], count: 'working', workDays: [1, 2, 3, 4, 5] }, { rate: 10, rateChanges: [{ from: '2026-08-11', rate: 12 }] });
+  assert.equal(H.leavePay(off('2026-08-10'), j), 80);
+  assert.equal(H.leavePay(off('2026-08-11'), j), 96);
+  assert.equal(H.leavePay(off('2026-08-11', { leave: 0.5 }), j), 48);
+  assert.equal(H.leavePay(off('2026-08-15'), j), 0, 'a Saturday that is not a working day');
+  const byHours = payJob({ unit: 'hours', hoursPerDay: 8 });
+  assert.equal(H.leavePay(off('2026-08-10', { leave: 4 }), byHours), 25);
+});
+
+test('holiday pay: a new figure only counts from its date, and nothing is paid until it is set', () => {
+  const dayPay = H.withDayPay([{ from: '2026-01-01', amount: 50 }], { amount: 55 }, '2026-08-11');
+  const j = payJob({ dayPay });
+  assert.deepEqual(['2025-12-31', '2026-08-10', '2026-08-11'].map((d) => H.leavePay(off(d), j)), [0, 50, 55]);
+  assert.deepEqual(leavePayEntries([off('2026-08-10')], [payJob({ dayPay: [] })]), []);
+  assert.deepEqual(leavePayEntries([off('2026-08-10')], [payJob({}, { pay: null })]).map((x) => x.date), ['2026-08-10'], 'no paydays set: on the day itself');
+});
+
+test('holiday pay from days off never changes hours or earnings on a day also worked', () => {
+  const worked = { id: 'w', jobId: 'j', date: '2026-08-10', start: '17:00', end: '22:00' };
+  const j = payJob();
+  const now = new Date('2026-12-01T12:00:00');
+  assert.deepEqual(summarize([worked, off('2026-08-10')], { j }, now), summarize([worked], { j }, now));
+});

@@ -11,7 +11,7 @@
 
 const KEY = 'workmate.v1';
 const listeners = new Set();
-const SCHEMA = 5;
+const SCHEMA = 6;
 let lastRaw = null; // what this copy last read from or wrote to storage
 
 function guessLocale() {
@@ -160,9 +160,12 @@ async function load() {
 
 // Jobs saved before work profiles existed have no profile. Back then the app was built for Domino's,
 // so a delivery job keeps its Domino's extras (far drops, rota links) and anything else is a regular job.
+// Holiday pay for each day off (late December 2026): older data has none set, so no pay appears by itself.
 function migrateJob(j) {
-  if (!j || typeof j !== 'object' || 'profile' in j) return j;
-  return { ...j, profile: j.delivery ? 'dominos' : '' };
+  if (!j || typeof j !== 'object') return j;
+  const out = 'profile' in j ? { ...j } : { ...j, profile: j.delivery ? 'dominos' : '' };
+  if (out.holiday) out.holiday = { ...out.holiday, dayPay: Array.isArray(out.holiday.dayPay) ? out.holiday.dayPay.filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p?.from)) : [] };
+  return out;
 }
 
 // The Domino's rota types used to show a house for Close and a car for Rush. Swap those old

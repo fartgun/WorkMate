@@ -1,5 +1,5 @@
 // Offline support: cache the app so it opens without signal.
-const CACHE = 'workmate-v15';
+const CACHE = 'workmate-v16';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest',
   'js/app.js', 'js/calc.js', 'js/util.js', 'js/exporters.js', 'js/importer.js', 'js/pay.js', 'js/holiday.js', 'js/icons.js', 'js/store.js', 'js/drive.js', 'js/config.js', 'js/actions.js', 'js/notify.js', 'js/native.js', 'js/tax.js', 'js/update.js', 'fonts/bricolage.woff2',
